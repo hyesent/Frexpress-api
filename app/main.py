@@ -5,10 +5,12 @@ from .config import settings
 from .supabase_gateway import gateway
 from .relay import relay
 from .api import router
+from .auth import router as auth_router
 
 app=FastAPI(title='Frexpress² Backend API',version='1.1.0',description='V1 social backend: identity, relationships, chats, text Stories, text Posts, channels and communities.')
 app.add_middleware(CORSMiddleware,allow_origins=settings.origins,allow_credentials=True,allow_methods=['GET','POST','PATCH','PUT','DELETE','OPTIONS'],allow_headers=['Authorization','Content-Type'])
 app.include_router(router)
+app.include_router(auth_router)
 @app.get('/health')
 async def health(): return {'status':'ok','service':'frexpress-v1.1','message_persistence':False,'relay_mode':'in-memory'}
 @app.websocket('/relay/chats/{chat_id}')

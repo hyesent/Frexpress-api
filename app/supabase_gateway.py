@@ -1,5 +1,6 @@
 """User-scoped Supabase REST gateway. All ordinary writes retain caller JWT/RLS."""
 import httpx
+import jwt
 from fastapi import HTTPException
 from .config import settings
 
@@ -24,12 +25,18 @@ class SupabaseGateway:
             r=await c.post(f"{self.base}/rest/v1/rpc/{fn}",json=body,headers=self.headers(jwt))
         if r.status_code>=400: raise HTTPException(status_code=400,detail=r.text)
         return r.json() if r.content else None
-    async def user_id(self,jwt:str)->str:
-        async with httpx.AsyncClient(timeout=10) as c: r=await c.get(f"{self.base}/auth/v1/user",headers=self.headers(jwt))
-        if r.status_code!=200: raise HTTPException(status_code=401,detail="Invalid or expired access token")
-        uid=r.json().get("id")
-        if not uid: raise HTTPException(status_code=401,detail="Authenticated user ID missing")
-        return uid
+    async def user_id(self,jwt_token:str)->str:
+        try:
+            claims=jwt.decode(jwt_token, settings.supabase_jwt_secret, algorithms=["HS256"], audience="authenticated", options={"require":["sub","exp","iat"]})
+            uid=claims.get("sub"); jti=claims.get("jti")
+            if not uid or not jti: raise ValueError("missing identity")
+            headers={"apikey":settings.supabase_service_role_key,"Authorization":f"Bearer {settings.supabase_service_role_key}"}
+            async with httpx.AsyncClient(timeout=8) as c:
+                r=await c.get(f"{self.base}/rest/v1/auth_sessions",params={"select":"jti","jti":f"eq.{jti}","account_id":f"eq.{uid}","revoked_at":"is.null","expires_at":f"gt.{__import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()}","limit":"1"},headers=headers)
+            if r.status_code!=200 or not r.json(): raise ValueError("session revoked or missing")
+            return uid
+        except Exception:
+            raise HTTPException(status_code=401,detail="Invalid or expired Frexpress session")
     async def is_chat_member(self,jwt,chat_id,user_id):
         rows=await self.request("GET","chat_members",jwt,params={"select":"user_id","chat_id":f"eq.{chat_id}","user_id":f"eq.{user_id}","limit":"1"})
         return bool(rows)
