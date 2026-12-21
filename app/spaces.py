@@ -1,0 +1,191 @@
+"""Ephemeral Frexpress Spaces state and opaque discrete-audio relay.
+
+No database, disk, or server-side transcript/audio persistence is used here.
+"""
+from __future__ import annotations
+import asyncio, base64, time, uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone, timedelta
+from typing import Any
+from fastapi import WebSocket
+
+ROOM_TYPES = {"private", "open", "public", "multi_speaker"}
+MAX_UNIT_BYTES = 256 * 1024
+MAX_DURATION_MS = 120_000
+
+@dataclass
+class Participant:
+    user_id: str
+    joined_at: str
+    role: str = "audience"
+    temp_expires: float | None = None
+    temp_label: str | None = None
+
+@dataclass
+class Space:
+    id: str
+    owner_id: str
+    room_type: str
+    title: str
+    is_public: bool
+    created_at: str
+    host_start_at: str
+    invited_ids: set[str] = field(default_factory=set)
+    designated_speakers: set[str] = field(default_factory=set)
+    participants: dict[str, Participant] = field(default_factory=dict)
+    requests: dict[str, str] = field(default_factory=dict)
+    sockets: dict[str, set[WebSocket]] = field(default_factory=dict)
+    subscriptions: dict[str, set[str]] = field(default_factory=dict)
+    ptt_state: dict[str, Any] = field(default_factory=lambda: {"active_speaker": None, "queue": [], "grants": [], "updated_at": None})
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+class SpacesHub:
+    def __init__(self):
+        self.spaces: dict[str, Space] = {}
+
+    def _expire(self, s: Space):
+        now = time.time()
+        expired=[]
+        for uid,p in s.participants.items():
+            if p.temp_expires and p.temp_expires <= now:
+                p.temp_expires=None; p.temp_label=None
+                if p.role == "temp_speaker": p.role="audience"
+                expired.append(uid)
+        if expired:
+            s.ptt_state["grants"]=[g for g in s.ptt_state["grants"] if g["speaker_id"] not in expired]
+            if s.ptt_state["active_speaker"] in expired: s.ptt_state["active_speaker"]=None
+            s.ptt_state["updated_at"]=datetime.now(timezone.utc).isoformat()
+
+    def get(self, space_id: str) -> Space:
+        s=self.spaces.get(space_id)
+        if not s: raise KeyError("Space not found or no longer active")
+        self._expire(s); return s
+
+    def can_speak(self,s:Space,uid:str)->bool:
+        self._expire(s); p=s.participants.get(uid)
+        if not p: return False
+        if s.room_type in ("private","open"): return True
+        if s.room_type=="public": return uid==s.owner_id or p.role=="temp_speaker"
+        return uid==s.owner_id or uid in s.designated_speakers or p.role=="temp_speaker"
+
+    async def create(self,uid:str,room_type:str,title:str,is_public:bool,invited:list[str],speakers:list[str],host_start_at:str|None):
+        if room_type not in ROOM_TYPES: raise ValueError("Unsupported room type")
+        if room_type=="private": is_public=False
+        if room_type=="public": is_public=True
+        now=datetime.now(timezone.utc)
+        anchor=host_start_at or now.isoformat()
+        # Require a parseable absolute timestamp; preserve the supplied UTC offset.
+        try: datetime.fromisoformat(anchor.replace('Z','+00:00'))
+        except ValueError: raise ValueError("host_start_at must be an ISO-8601 timestamp")
+        sid=str(uuid.uuid4()); s=Space(sid,uid,room_type,title,is_public,now.isoformat(),anchor,set(invited),set(speakers))
+        s.participants[uid]=Participant(uid,now.isoformat(),"owner")
+        for x in speakers:
+            if x!=uid and room_type=="multi_speaker": s.designated_speakers.add(x)
+        s.ptt_state["updated_at"]=now.isoformat(); self.spaces[sid]=s
+        return self.snapshot(s,uid)
+
+    def snapshot(self,s:Space,uid:str):
+        self._expire(s)
+        return {"space_id":s.id,"owner_id":s.owner_id,"room_type":s.room_type,"title":s.title,"is_public":s.is_public,
+          "created_at":s.created_at,"host_start_at":s.host_start_at,"room_timer_position_ms":self.timer_position(s),
+          "role":s.participants[uid].role if uid in s.participants else None,
+          "can_speak":self.can_speak(s,uid),"participants":[{"user_id":p.user_id,"role":p.role,"temp_label":p.temp_label} for p in s.participants.values()],
+          "speaker_requests":[{"user_id":x,"requested_at":t} for x,t in s.requests.items()] if uid==s.owner_id else [],
+          "ptt_state":s.ptt_state}
+
+    def timer_position(self,s:Space)->int:
+        anchor=datetime.fromisoformat(s.host_start_at.replace('Z','+00:00'))
+        return max(0,int((datetime.now(timezone.utc)-anchor.astimezone(timezone.utc)).total_seconds()*1000))
+
+    async def broadcast(self,s:Space,event:dict[str,Any],exclude:str|None=None):
+        dead=[]
+        for uid,socks in list(s.sockets.items()):
+            if uid==exclude: continue
+            for ws in list(socks):
+                try: await ws.send_json(event)
+                except Exception: dead.append((uid,ws))
+        for uid,ws in dead: await self.disconnect(s,uid,ws)
+
+    async def connect(self,s:Space,uid:str,ws:WebSocket):
+        await ws.accept()
+        async with s.lock:
+            if uid not in s.participants: raise PermissionError("Join the Space before opening its socket")
+            s.sockets.setdefault(uid,set()).add(ws)
+        await ws.send_json({"type":"space_state","space":self.snapshot(s,uid)})
+        await self.broadcast(s,{"type":"participant_joined","user_id":uid},exclude=uid)
+
+    async def disconnect(self,s:Space,uid:str,ws:WebSocket):
+        async with s.lock:
+            s.sockets.get(uid,set()).discard(ws)
+            if not s.sockets.get(uid): s.sockets.pop(uid,None)
+
+    async def join(self,s:Space,uid:str):
+        if uid not in s.participants:
+            if s.room_type=="private" and uid not in s.invited_ids and uid!=s.owner_id: raise PermissionError("Private Space is invite-only")
+            now=datetime.now(timezone.utc).isoformat(); role="designated_speaker" if uid in s.designated_speakers else "audience"
+            s.participants[uid]=Participant(uid,now,role)
+            await self.broadcast(s,{"type":"participant_joined","user_id":uid,"role":role})
+        return self.snapshot(s,uid)
+
+    async def request_speaker(self,s:Space,uid:str):
+        if uid not in s.participants: raise PermissionError("Not a participant")
+        if s.room_type not in ("public","multi_speaker"): raise ValueError("Speaker requests are only used in Public and Multi-Speaker Spaces")
+        if self.can_speak(s,uid): raise ValueError("You already have speaking permission")
+        s.requests[uid]=datetime.now(timezone.utc).isoformat()
+        await self.broadcast(s,{"type":"speaker_request","user_id":uid,"requested_at":s.requests[uid]})
+        return {"status":"pending","user_id":uid}
+
+    async def grant(self,s:Space,actor:str,target:str,ttl:int,label:str):
+        if actor!=s.owner_id: raise PermissionError("Only the owner/host can grant speakers")
+        if target not in s.participants: raise ValueError("Target must join the Space first")
+        if not 5<=ttl<=3600: raise ValueError("Temporary speaker duration must be 5–3600 seconds")
+        p=s.participants[target]; p.role="temp_speaker"; p.temp_expires=time.time()+ttl; p.temp_label=label or "Temp speaker"
+        s.requests.pop(target,None)
+        grant={"speaker_id":target,"expires_at":datetime.fromtimestamp(p.temp_expires,timezone.utc).isoformat(),"label":p.temp_label}
+        s.ptt_state["grants"]=[g for g in s.ptt_state["grants"] if g["speaker_id"]!=target]+[grant]
+        s.ptt_state["updated_at"]=datetime.now(timezone.utc).isoformat()
+        await self.broadcast(s,{"type":"speaker_granted",**grant,"ptt_state":s.ptt_state})
+        return grant
+
+    async def revoke(self,s:Space,actor:str,target:str):
+        if actor!=s.owner_id: raise PermissionError("Only the owner/host can revoke speakers")
+        p=s.participants.get(target)
+        if not p: raise ValueError("Target is not a participant")
+        p.role="audience"; p.temp_expires=None; p.temp_label=None; s.requests.pop(target,None)
+        s.ptt_state["grants"]=[g for g in s.ptt_state["grants"] if g["speaker_id"]!=target]
+        if s.ptt_state["active_speaker"]==target: s.ptt_state["active_speaker"]=None
+        s.ptt_state["updated_at"]=datetime.now(timezone.utc).isoformat()
+        await self.broadcast(s,{"type":"speaker_revoked","user_id":target,"ptt_state":s.ptt_state})
+        return {"status":"revoked","user_id":target}
+
+    async def audio_unit(self,s:Space,uid:str,packet:dict[str,Any]):
+        if not self.can_speak(s,uid): raise PermissionError("Speaking permission is not active")
+        if s.ptt_state.get("active_speaker") != uid: raise PermissionError("Press-to-talk must be active before sending an audio unit")
+        required={"unit_id","room_timer_position","seq","timestamp","duration_ms","codec","ciphertext"}
+        if not required.issubset(packet): raise ValueError("Audio unit is missing required header fields")
+        unit=str(packet["unit_id"])
+        try: uuid.UUID(unit)
+        except Exception: raise ValueError("unit_id must be a UUID")
+        pos=packet["room_timer_position"]; seq=packet["seq"]; duration=packet["duration_ms"]
+        if not isinstance(pos,int) or pos<0 or pos>2**53: raise ValueError("Invalid room_timer_position")
+        if not isinstance(seq,int) or seq<0: raise ValueError("Invalid sequence number")
+        if not isinstance(duration,int) or not 1<=duration<=MAX_DURATION_MS: raise ValueError("Invalid duration_ms")
+        if not isinstance(packet["codec"],str) or len(packet["codec"])>32: raise ValueError("Invalid codec")
+        try: blob=base64.b64decode(packet["ciphertext"],validate=True)
+        except Exception: raise ValueError("ciphertext must be base64")
+        if not blob or len(blob)>MAX_UNIT_BYTES: raise ValueError("Encrypted audio unit exceeds size limit")
+        # The relay only reads the clear routing header and forwards ciphertext unchanged.
+        out={"type":"audio_unit","space_id":s.id,"speaker_id":uid,"unit_id":unit,"room_timer_position":pos,"seq":seq,
+             "timestamp":packet["timestamp"],"duration_ms":duration,"codec":packet["codec"],"ciphertext":packet["ciphertext"]}
+        recipients=[]
+        for rid,socks in s.sockets.items():
+            if rid==uid: continue
+            wanted=s.subscriptions.get(rid)
+            if wanted is None or uid in wanted:
+                recipients.extend(socks)
+        for ws in recipients:
+            try: await ws.send_json(out)
+            except Exception: pass
+        return {"type":"audio_ack","unit_id":unit,"forwarded_to":len({id(x) for x in recipients})}
+
+hub=SpacesHub()
