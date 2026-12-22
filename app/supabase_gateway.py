@@ -1,6 +1,7 @@
 """User-scoped Supabase REST gateway. All ordinary writes retain caller JWT/RLS."""
 import httpx
 import jwt
+import uuid
 from fastapi import HTTPException
 from .config import settings
 
@@ -29,7 +30,9 @@ class SupabaseGateway:
         try:
             claims=jwt.decode(jwt_token, settings.supabase_jwt_secret, algorithms=["HS256"], audience="authenticated", options={"require":["sub","exp","iat"]})
             uid=claims.get("sub"); jti=claims.get("jti")
-            if not uid or not jti: raise ValueError("missing identity")
+            if not uid or not jti or claims.get("role") != "authenticated": raise ValueError("missing authenticated identity")
+            uuid.UUID(str(uid))
+            uuid.UUID(str(jti))
             headers={"apikey":settings.supabase_service_role_key,"Authorization":f"Bearer {settings.supabase_service_role_key}"}
             async with httpx.AsyncClient(timeout=8) as c:
                 r=await c.get(f"{self.base}/rest/v1/auth_sessions",params={"select":"jti","jti":f"eq.{jti}","account_id":f"eq.{uid}","revoked_at":"is.null","expires_at":f"gt.{__import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()}","limit":"1"},headers=headers)

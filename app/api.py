@@ -270,7 +270,7 @@ async def create_community(data:dict[str,Any],ctx=Depends(auth)):
 async def create_community_group(community_id:str,data:dict[str,Any],ctx=Depends(auth)):
     t,u=ctx
     if not data.get('name'): raise HTTPException(400,'name required')
-    return await insert(t,'community_groups',{'community_id':community_id,'name':data['name'],'parent_group_id':data.get('parent_group_id')})
+    result=await insert(t,'community_groups',{'community_id':community_id,'name':data['name'].strip(),'parent_group_id':data.get('parent_group_id')}); return result[0] if isinstance(result,list) and result else result
 @router.post('/channels')
 async def create_channel(data:dict[str,Any],ctx=Depends(auth)):
     t,u=ctx
