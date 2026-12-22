@@ -36,10 +36,36 @@ class CommunityAdminAppointment(BaseModel):
     user_id:UUID
     group_id:UUID|None=None
     position_tag:str|None=Field(default=None,max_length=60)
-    level:int=Field(default=1,ge=1,le=4)
+class CommunityInvite(BaseModel):
+    user_id:UUID
+    relation:str=Field(default='friend',pattern='^(friend|follower)$')
+class CommunityCreate(BaseModel):
+    name:str=Field(min_length=2,max_length=80)
+    bio:str=Field(min_length=1,max_length=1000)
+    visibility:str=Field(default='public',pattern='^(public|private)$')
+class CommunityGroupCreate(BaseModel):
+    name:str=Field(min_length=2,max_length=80)
+    bio:str=Field(min_length=1,max_length=1000)
+    parent_group_id:UUID|None=None
+class ChatRequestCreate(BaseModel):
+    target_id:UUID
+    message:str=Field(min_length=1)
 class CommunityAnnouncementCreate(BaseModel):
     body:str=Field(min_length=1,max_length=4000)
     group_id:UUID|None=None
+class CommunityGroupMessaging(BaseModel):
+    manual_admin_only:bool=False
+    schedule_enabled:bool=False
+    schedule_days:list[int]=[]
+    lock_time:str|None=None
+    reopen_time:str|None=None
+    timezone:str='UTC'
+class CommunityPollCreate(BaseModel):
+    question:str=Field(min_length=3,max_length=500)
+    options:list[dict[str,str]]=Field(min_length=2,max_length=12)
+    results_visibility:str=Field(default='after_vote',pattern='^(live|after_vote)$')
+    lifecycle:str=Field(default='24_hours',pattern='^(1_hour|6_hours|12_hours|24_hours|3_days|7_days|custom)$')
+    expires_at:str
 class CelebrityVerificationCreate(BaseModel):
     document_refs:list[str]=Field(min_length=2,max_length=10)
 class FanAccountCreate(BaseModel):
@@ -276,9 +302,9 @@ async def story_analytics(story_id:str,ctx=Depends(auth)):
 async def create_post(data:PostCreate,ctx=Depends(auth)):
     t,u=ctx; post=await insert(t,'posts',{'author_id':u,**data.model_dump()}); return post
 @router.get('/feed')
-async def feed(scope:str=Query('following',pattern='^(country|world|following|friends)$'),limit:int=Query(30,ge=1,le=100),ctx=Depends(auth)):
+async def feed(scope:str=Query('following',pattern='^(country|world|following|friends)$'),section:str=Query('All',pattern='^(Friends|Following|Trending|Channels|Community|All)$'),limit:int=Query(30,ge=1,le=100),offset:int=Query(0,ge=0),ctx=Depends(auth)):
     t,u=ctx
-    return await gateway.rpc('get_feed',t,{'p_scope':scope,'p_limit':limit,'p_offset':0})
+    return await gateway.rpc('get_feed_v2',t,{'p_scope':scope,'p_section':section,'p_limit':limit,'p_offset':offset})
 @router.get('/posts/me/deleted')
 async def my_deleted_posts(ctx=Depends(auth)):
     t,u=ctx
@@ -408,8 +434,10 @@ async def revoke_device(device_pk:str,ctx=Depends(auth)):
     await gateway.revoke_device_sessions(device_pk,u)
     return result
 @router.post('/chat-requests')
-async def create_chat_request(data:FollowAction,ctx=Depends(auth)):
-    t,u=ctx; return await gateway.rpc('create_chat_request',t,{'p_recipient_id':data.target_id})
+async def create_chat_request(data:ChatRequestCreate,ctx=Depends(auth)):
+    t,u=ctx
+    if len(data.message.strip().split())>100: raise HTTPException(422,'Message requests are limited to 100 words')
+    return await gateway.rpc('create_chat_request',t,{'p_recipient_id':str(data.target_id),'p_initial_message':data.message.strip()})
 
 @router.get('/chat-requests')
 async def list_chat_requests(ctx=Depends(auth)):
@@ -427,15 +455,26 @@ async def read_notification(notification_id:str,ctx=Depends(auth)):
     t,u=ctx; from datetime import datetime,timezone; return await patch(t,'notifications',{'id':f'eq.{notification_id}','recipient_id':f'eq.{u}'},{'read_at':datetime.now(timezone.utc).isoformat()})
 
 @router.post('/communities')
-async def create_community(data:dict[str,Any],ctx=Depends(auth)):
+async def create_community(data:CommunityCreate,ctx=Depends(auth)):
     t,u=ctx
-    if not data.get('name'): raise HTTPException(400,'name required')
-    return await insert(t,'communities',{'name':data['name'],'created_by':u})
+    return await gateway.rpc('create_community',t,{'p_name':data.name.strip(),'p_bio':data.bio.strip(),'p_visibility':data.visibility})
+
+@router.post('/communities/{community_id}/invitations')
+async def invite_community_member(community_id:UUID,data:CommunityInvite,ctx=Depends(auth)):
+    t,u=ctx
+    return await gateway.rpc('invite_to_community',t,{'p_community_id':str(community_id),'p_user_id':str(data.user_id),'p_relation':data.relation})
+
+@router.post('/communities/{community_id}/join')
+async def join_community_member(community_id:UUID,ctx=Depends(auth)):
+    t,u=ctx; return await gateway.rpc('join_community',t,{'p_community_id':str(community_id)})
+
+@router.post('/community-invitations/{invitation_id}/resolve')
+async def resolve_community_invitation(invitation_id:UUID,accept:bool,ctx=Depends(auth)):
+    t,u=ctx; return await gateway.rpc('respond_community_invitation',t,{'p_invitation_id':str(invitation_id),'p_accept':accept})
 @router.post('/communities/{community_id}/groups')
-async def create_community_group(community_id:str,data:dict[str,Any],ctx=Depends(auth)):
+async def create_community_group(community_id:UUID,data:CommunityGroupCreate,ctx=Depends(auth)):
     t,u=ctx
-    if not data.get('name'): raise HTTPException(400,'name required')
-    return await insert(t,'community_groups',{'community_id':community_id,'name':data['name'],'parent_group_id':data.get('parent_group_id')})
+    return await gateway.rpc('create_community_group',t,{'p_community_id':str(community_id),'p_name':data.name.strip(),'p_bio':data.bio.strip(),'p_parent_group_id':str(data.parent_group_id) if data.parent_group_id else None})
 @router.post('/channels')
 async def create_channel(data:dict[str,Any],ctx=Depends(auth)):
     t,u=ctx
@@ -474,12 +513,12 @@ async def set_community_nickname(group_id:UUID,data:CommunityNickname,ctx=Depend
 @router.post('/communities/{community_id}/admins')
 async def appoint_community_admin(community_id:UUID,data:CommunityAdminAppointment,ctx=Depends(auth)):
     t,u=ctx
-    return await gateway.rpc('appoint_community_group_admin',t,{'p_community_id':str(community_id),'p_group_id':str(data.group_id) if data.group_id else None,'p_user_id':str(data.user_id),'p_position_tag':data.position_tag or '', 'p_level':data.level})
+    return await gateway.rpc('appoint_community_group_admin',t,{'p_community_id':str(community_id),'p_group_id':str(data.group_id) if data.group_id else None,'p_user_id':str(data.user_id),'p_position_tag':data.position_tag or ''})
 
 @router.get('/communities/{community_id}/admins')
 async def list_community_admins(community_id:UUID,ctx=Depends(auth)):
     t,u=ctx
-    return await rows(t,'community_admins',{'select':'id,community_id,group_id,user_id,position_tag,level,appointed_by,created_at','community_id':f'eq.{community_id}','order':'level.asc,created_at.asc'})
+    return await rows(t,'community_admins',{'select':'id,community_id,group_id,user_id,admin_type,position_tag,appointed_by,created_at','community_id':f'eq.{community_id}','order':'created_at.asc'})
 
 @router.delete('/communities/admins/{admin_id}')
 async def remove_community_admin(admin_id:UUID,ctx=Depends(auth)):
@@ -487,14 +526,29 @@ async def remove_community_admin(admin_id:UUID,ctx=Depends(auth)):
     return await gateway.rpc('remove_community_group_admin',t,{'p_admin_id':str(admin_id)})
 
 @router.get('/communities/{community_id}/announcements')
-async def get_community_announcements(community_id:UUID,ctx=Depends(auth)):
+async def get_community_announcements(community_id:UUID,group_id:UUID|None=None,ctx=Depends(auth)):
     t,u=ctx
-    return await rows(t,'community_announcements',{'select':'*','community_id':f'eq.{community_id}','order':'created_at.desc'})
+    params={'select':'*','community_id':f'eq.{community_id}','order':'is_pinned.desc,created_at.desc'}
+    params['group_id']=f'eq.{group_id}' if group_id else 'is.null'
+    return await rows(t,'community_announcements',params)
 
 @router.post('/communities/{community_id}/announcements')
 async def create_community_announcement(community_id:UUID,data:CommunityAnnouncementCreate,ctx=Depends(auth)):
     t,u=ctx
-    return await insert(t,'community_announcements',{'community_id':str(community_id),'group_id':str(data.group_id) if data.group_id else None,'author_id':u,'body':data.body.strip()})
+    return await gateway.rpc('create_community_announcement',t,{'p_community_id':str(community_id),'p_group_id':str(data.group_id) if data.group_id else None,'p_body':data.body.strip()})
+
+@router.post('/community-announcements/{announcement_id}/pin')
+async def pin_community_announcement(announcement_id:UUID,pinned:bool,ctx=Depends(auth)):
+    t,u=ctx; return await gateway.rpc('pin_community_announcement',t,{'p_announcement_id':str(announcement_id),'p_pinned':pinned})
+
+@router.patch('/community-groups/{group_id}/anonymous-mode')
+async def set_community_anonymous_mode(group_id:UUID,data:AnonymousMode,ctx=Depends(auth)):
+    t,u=ctx; return await gateway.rpc('set_community_anonymous_enabled',t,{'p_group_id':str(group_id),'p_enabled':data.enabled})
+
+@router.patch('/community-groups/{group_id}/messaging')
+async def set_community_group_messaging_route(group_id:UUID,data:CommunityGroupMessaging,ctx=Depends(auth)):
+    t,u=ctx
+    return await gateway.rpc('set_community_group_messaging',t,{'p_group_id':str(group_id),'p_manual_admin_only':data.manual_admin_only,'p_schedule_enabled':data.schedule_enabled,'p_schedule_days':data.schedule_days,'p_lock_time':data.lock_time,'p_reopen_time':data.reopen_time,'p_timezone':data.timezone})
 
 @router.get('/channels')
 async def channels(ctx=Depends(auth)):
@@ -508,6 +562,63 @@ async def communities(ctx=Depends(auth)):
 @router.get('/communities/{community_id}/groups')
 async def community_groups(community_id:str,ctx=Depends(auth)):
     t,u=ctx; return await rows(t,'community_groups',{'select':'*','community_id':f'eq.{community_id}','order':'created_at.asc'})
+
+@router.get('/communities/{community_id}/feed')
+async def community_feed(community_id:UUID,limit:int=Query(40,ge=1,le=100),offset:int=Query(0,ge=0),ctx=Depends(auth)):
+    t,u=ctx; return await gateway.rpc('get_community_feed',t,{'p_community_id':str(community_id),'p_scope':'world','p_limit':limit,'p_offset':offset})
+
+@router.get('/community-groups/{group_id}/messages')
+async def community_group_messages(group_id:UUID,ctx=Depends(auth)):
+    t,u=ctx; return await rows(t,'community_group_messages',{'select':'id,group_id,sender_id,body,is_pinned,pinned_at,created_at','group_id':f'eq.{group_id}','deleted_at':'is.null','order':'created_at.asc','limit':'200'})
+
+@router.post('/community-groups/{group_id}/messages')
+async def send_community_group_message(group_id:UUID,data:BodyCreate,ctx=Depends(auth)):
+    t,u=ctx; return await insert(t,'community_group_messages',{'group_id':str(group_id),'sender_id':u,'body':data.body.strip()})
+
+@router.post('/community-group-messages/{message_id}/pin')
+async def pin_community_group_message(message_id:UUID,pinned:bool,ctx=Depends(auth)):
+    t,u=ctx; return await gateway.rpc('pin_community_group_message',t,{'p_message_id':str(message_id),'p_pinned':pinned})
+
+@router.delete('/community-group-messages/{message_id}')
+async def delete_community_group_message(message_id:UUID,ctx=Depends(auth)):
+    t,u=ctx; return await gateway.rpc('delete_community_group_message',t,{'p_message_id':str(message_id)})
+
+@router.post('/community-groups/{group_id}/anonymous')
+async def submit_community_anonymous(group_id:UUID,data:BodyCreate,ctx=Depends(auth)):
+    t,u=ctx; return await gateway.rpc('submit_community_anonymous_text',t,{'p_group_id':str(group_id),'p_body':data.body.strip()})
+
+@router.get('/community-groups/{group_id}/anonymous')
+async def get_community_anonymous(group_id:UUID,ctx=Depends(auth)):
+    t,u=ctx; return await rows(t,'community_anonymous_submissions',{'select':'id,group_id,body,created_at','group_id':f'eq.{group_id}','order':'created_at.desc','limit':'500'})
+
+@router.get('/community-groups/{group_id}/polls')
+async def get_community_group_polls(group_id:UUID,ctx=Depends(auth)):
+    t,u=ctx; return await rows(t,'community_polls',{'select':'*','group_id':f'eq.{group_id}','order':'created_at.desc','limit':'100'})
+
+@router.post('/community-group-messages/{message_id}/view')
+async def record_community_group_message_view(message_id:UUID,ctx=Depends(auth)):
+    t,u=ctx; return await gateway.rpc('record_community_group_message_view',t,{'p_message_id':str(message_id)})
+
+@router.get('/community-group-messages/{message_id}/view-count')
+async def community_group_message_view_count(message_id:UUID,ctx=Depends(auth)):
+    t,u=ctx; return await gateway.rpc('get_community_group_message_view_count',t,{'p_message_id':str(message_id)})
+
+@router.post('/community-polls/{poll_id}/close')
+async def close_community_poll(poll_id:UUID,ctx=Depends(auth)):
+    t,u=ctx; return await gateway.rpc('close_community_poll',t,{'p_poll_id':str(poll_id)})
+
+@router.post('/community-groups/{group_id}/polls')
+async def create_community_group_poll(group_id:UUID,data:CommunityPollCreate,ctx=Depends(auth)):
+    t,u=ctx
+    return await gateway.rpc('create_community_poll',t,{'p_group_id':str(group_id),'p_question':data.question,'p_options':data.options,'p_results_visibility':data.results_visibility,'p_lifecycle':data.lifecycle,'p_expires_at':data.expires_at})
+
+@router.post('/community-polls/{poll_id}/vote')
+async def vote_community_poll(poll_id:UUID,data:dict[str,str],ctx=Depends(auth)):
+    t,u=ctx; return await gateway.rpc('cast_community_poll_vote',t,{'p_poll_id':str(poll_id),'p_option_id':data.get('option_id','')})
+
+@router.get('/community-polls/{poll_id}/results')
+async def community_poll_results(poll_id:UUID,ctx=Depends(auth)):
+    t,u=ctx; return await gateway.rpc('get_community_poll_results',t,{'p_poll_id':str(poll_id)})
 
 @router.post('/community-groups/{group_id}/join')
 async def join_community_group(group_id: UUID, ctx=Depends(auth)):
