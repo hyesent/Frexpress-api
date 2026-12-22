@@ -23,6 +23,7 @@ class MessageReference(BaseModel): message_id:UUID
 class StoryCreate(BaseModel): body:str=Field(min_length=1,max_length=10000); audience_type:str=Field(pattern='^(public|private)$'); audience:dict[str,Any]=Field(default_factory=dict); ttl_seconds:int=Field(ge=1800); comments_enabled:bool=True; likes_enabled:bool=True
 class PostCreate(BaseModel): body:str=Field(min_length=1,max_length=10000); visibility:str=Field(pattern='^(friends|followers|global|custom)$'); excluded_ids:list[str]=[]; location:str|None=None; hashtags:list[str]=[]; category_pills:list[str]=[]; community_id:str|None=None; origin_group_id:str|None=None
 class BodyCreate(BaseModel): body:str=Field(min_length=1,max_length=5000)
+class CommentCreate(BaseModel): body:str=Field(min_length=1,max_length=5000); parent_comment_id:UUID|None=None
 class CommentSettings(BaseModel): comments_enabled:bool=True; allowlist_enabled:bool=False
 class StorySettings(BaseModel): comments_enabled:bool=True; likes_enabled:bool=True
 class AnonymousMode(BaseModel): enabled:bool
@@ -377,24 +378,35 @@ async def post_feedback(post_id:str,data:FeedbackCreate,ctx=Depends(auth)):
     t,u=ctx; return await gateway.request('POST','post_feedback',t,params={'on_conflict':'post_id,user_id'},body={'post_id':post_id,'user_id':u,'kind':data.kind},headers={'Prefer':'resolution=merge-duplicates,return=representation'})
 
 @router.post('/posts/{post_id}/comments')
-async def comment_post(post_id:str,data:BodyCreate,ctx=Depends(auth)):
-    t,u=ctx; return await insert(t,'comments',{'post_id':post_id,'author_id':u,'body':data.body})
+async def comment_post(post_id:str,data:CommentCreate,ctx=Depends(auth)):
+    t,u=ctx
+    payload={'post_id':post_id,'author_id':u,'body':data.body}
+    if data.parent_comment_id:
+        parent=await rows(t,'comments',{'select':'id,post_id','id':f'eq.{data.parent_comment_id}','deleted_at':'is.null','limit':'1'})
+        if not parent or parent[0].get('post_id')!=post_id: raise HTTPException(400,'Reply target must belong to the same post')
+        payload['parent_comment_id']=str(data.parent_comment_id)
+    return await insert(t,'comments',payload)
 @router.get('/posts/{post_id}/comments')
 async def get_comments(post_id:str,ctx=Depends(auth)):
     t,u=ctx; return await rows(t,'comments',{'select':'*','post_id':f'eq.{post_id}','deleted_at':'is.null','order':'created_at.asc'})
 @router.patch('/comments/{comment_id}')
 async def edit_comment(comment_id:UUID,data:BodyCreate,ctx=Depends(auth)):
     t,u=ctx
-    own=await rows(t,'comments',{'select':'id','id':f'eq.{comment_id}','author_id':f'eq.{u}','deleted_at':'is.null','limit':'1'})
+    own=await rows(t,'comments',{'select':'id,created_at','id':f'eq.{comment_id}','author_id':f'eq.{u}','deleted_at':'is.null','limit':'1'})
     if not own: raise HTTPException(404,'Comment not found')
-    return await patch(t,'comments',{'id':f'eq.{comment_id}','author_id':f'eq.{u}','deleted_at':'is.null'},{'body':data.body})
+    from datetime import datetime,timezone,timedelta
+    created=datetime.fromisoformat(own[0]['created_at'].replace('Z','+00:00'))
+    if datetime.now(timezone.utc)>created+timedelta(hours=1): raise HTTPException(403,'Comments can only be edited within one hour of creation')
+    return await patch(t,'comments',{'id':f'eq.{comment_id}','author_id':f'eq.{u}','deleted_at':'is.null'},{'body':data.body,'updated_at':datetime.now(timezone.utc).isoformat()})
 
 @router.delete('/comments/{comment_id}')
 async def delete_comment(comment_id:UUID,ctx=Depends(auth)):
     t,u=ctx
-    own=await rows(t,'comments',{'select':'id','id':f'eq.{comment_id}','author_id':f'eq.{u}','deleted_at':'is.null','limit':'1'})
+    own=await rows(t,'comments',{'select':'id,created_at','id':f'eq.{comment_id}','author_id':f'eq.{u}','deleted_at':'is.null','limit':'1'})
     if not own: raise HTTPException(404,'Comment not found')
-    from datetime import datetime,timezone
+    from datetime import datetime,timezone,timedelta
+    created=datetime.fromisoformat(own[0]['created_at'].replace('Z','+00:00'))
+    if datetime.now(timezone.utc)>created+timedelta(hours=1): raise HTTPException(403,'Comments can only be deleted within one hour of creation')
     return await patch(t,'comments',{'id':f'eq.{comment_id}','author_id':f'eq.{u}'},{'deleted_at':datetime.now(timezone.utc).isoformat()})
 
 @router.post('/comments/{comment_id}/likes')
@@ -640,9 +652,15 @@ async def community_group_members(group_id: UUID, ctx=Depends(auth)):
 
 # BuizHub: professional identity and business-only conversations are separate from ordinary Chats.
 class BuizProfileUpsert(BaseModel):
+    business_name: str = Field(default='', max_length=120)
+    category: str = Field(default='', max_length=80)
+    location: str = Field(default='', max_length=160)
+    phone: str = Field(default='', max_length=40)
+    contact_email: str = Field(default='', max_length=254)
     bio: str = Field(default='', max_length=1500)
     skills: list[str] = Field(default_factory=list, max_length=5)
     portfolio_url: str | None = Field(default=None, max_length=500)
+    include_in_feed: bool = False
 class BuizListingCreate(BaseModel):
     title: str = Field(min_length=2, max_length=120)
     description: str = Field(min_length=1, max_length=4000)
@@ -652,11 +670,20 @@ class BusinessTransactionCreate(BaseModel):
     professional_id: UUID
     listing_id: UUID | None = None
     request_text: str = Field(min_length=1, max_length=4000)
+    request_kind: str = Field(default='service', pattern='^(goods|service)$')
     budget_amount: float | None = Field(default=None, ge=0)
+class BusinessTransactionUpdate(BaseModel):
+    status: str = Field(pattern='^(accepted|discussion|delivered|received|reviewed|declined|cancelled)$')
+    agreed_amount: float | None = Field(default=None, ge=0)
+    delivery_date: str | None = None
+    delivery_note: str | None = Field(default=None, max_length=2000)
+class BusinessReviewCreate(BaseModel):
+    rating: int = Field(ge=1, le=5)
+    body: str = Field(default='', max_length=2000)
 class BusinessBroadcastCreate(BaseModel):
     title: str = Field(min_length=1, max_length=80)
     body: str = Field(min_length=1, max_length=2000)
-    recipient_ids: list[UUID] = Field(min_length=1, max_length=100)
+    recipient_ids: list[UUID] = Field(min_length=1)
 
 @router.get('/buizhub/me')
 async def buizhub_my_profile(ctx=Depends(auth)):
@@ -671,7 +698,7 @@ async def buizhub_upsert_profile(data:BuizProfileUpsert,ctx=Depends(auth)):
     if data.portfolio_url and not data.portfolio_url.startswith(('https://','http://')):
         raise HTTPException(422,'Portfolio URL must use HTTP or HTTPS')
     existing=await rows(t,'business_profiles',{'select':'id','user_id':f'eq.{u}','limit':'1'})
-    payload={'user_id':u,'bio':data.bio,'skills':skills,'portfolio_url':data.portfolio_url}
+    payload={'user_id':u,'business_name':data.business_name.strip(),'category':data.category.strip(),'location':data.location.strip(),'phone':data.phone.strip(),'contact_email':data.contact_email.strip(),'bio':data.bio,'skills':skills,'portfolio_url':data.portfolio_url,'include_in_feed':data.include_in_feed}
     if existing:
         result=await patch(t,'business_profiles',{'user_id':f'eq.{u}'},payload)
         return result[0] if result else payload
@@ -681,7 +708,7 @@ async def buizhub_upsert_profile(data:BuizProfileUpsert,ctx=Depends(auth)):
 @router.get('/buizhub/gigs')
 async def buizhub_listings(q:str|None=None,ctx=Depends(auth)):
     t,u=ctx
-    params={'select':'*,business_profiles!inner(user_id,bio)','status':'eq.active','order':'created_at.desc','limit':'60'}
+    params={'select':'*,business_profiles!inner(user_id,bio,business_name,category,location,include_in_feed)','status':'eq.active','order':'created_at.desc','limit':'60'}
     data=await rows(t,'business_listings',params)
     if q:
         term=q.casefold()
@@ -699,7 +726,11 @@ async def buizhub_create_listing(data:BuizListingCreate,ctx=Depends(auth)):
 @router.get('/buizhub/transactions')
 async def buizhub_transactions(ctx=Depends(auth)):
     t,u=ctx
-    return await rows(t,'business_transaction_members',{'select':'transaction_id,business_transactions(*)','user_id':f'eq.{u}','order':'created_at.desc','limit':'100'})
+    rows_data=await rows(t,'business_transaction_members',{'select':'transaction_id,business_transactions(*)','user_id':f'eq.{u}','order':'created_at.desc','limit':'300'})
+    counts={}
+    for item in reversed(rows_data):
+        tx=item.get('business_transactions') or {}; key=tx.get('professional_id'); counts[key]=counts.get(key,0)+1; tx['repeat_number']=counts[key]
+    return rows_data
 
 @router.post('/buizhub/transactions')
 async def buizhub_create_transaction(data:BusinessTransactionCreate,ctx=Depends(auth)):
@@ -707,21 +738,196 @@ async def buizhub_create_transaction(data:BusinessTransactionCreate,ctx=Depends(
     if str(data.professional_id)==u: raise HTTPException(400,'You cannot open a transaction with your own professional profile')
     prof=await rows(t,'business_profiles',{'select':'user_id','user_id':f'eq.{data.professional_id}','limit':'1'})
     if not prof: raise HTTPException(404,'Professional profile not found')
-    result=await insert(t,'business_transactions',{'customer_id':u,'professional_id':str(data.professional_id),'listing_id':str(data.listing_id) if data.listing_id else None,'request_text':data.request_text,'budget_amount':data.budget_amount,'status':'requested'})
+    if data.listing_id:
+        listing=await rows(t,'business_listings',{'select':'id,user_id,kind,status','id':f'eq.{data.listing_id}','user_id':f'eq.{data.professional_id}','status':'eq.active','limit':'1'})
+        if not listing: raise HTTPException(404,'This listing is no longer available')
+        expected='goods' if listing[0].get('kind')=='product' else 'service'
+        if data.request_kind!=expected: raise HTTPException(422,'The enquiry type does not match this listing')
+    result=await insert(t,'business_transactions',{'customer_id':u,'professional_id':str(data.professional_id),'listing_id':str(data.listing_id) if data.listing_id else None,'request_text':data.request_text,'request_kind':data.request_kind,'budget_amount':data.budget_amount,'status':'requested'})
     tx=result[0] if isinstance(result,list) else result
     return tx
 
 @router.get('/buizhub/inbox')
 async def buizhub_inbox(ctx=Depends(auth)):
     t,u=ctx
-    return await rows(t,'business_transaction_members',{'select':'transaction_id,business_transactions(id,customer_id,professional_id,status,request_text,created_at)','user_id':f'eq.{u}','order':'created_at.desc','limit':'100'})
+    rows_data=await rows(t,'business_transaction_members',{'select':'transaction_id,business_transactions(id,customer_id,professional_id,status,request_text,request_kind,agreed_amount,delivery_date,delivery_note,chat_id,listing_id,created_at,delivered_at)','user_id':f'eq.{u}','order':'created_at.desc','limit':'300'})
+    counts={}
+    for item in reversed(rows_data):
+        tx=item.get('business_transactions') or {}; key=tx.get('customer_id'); counts[key]=counts.get(key,0)+1; tx['repeat_number']=counts[key]
+    return rows_data
+
+@router.get('/buizhub/customers')
+async def buizhub_customers(ctx=Depends(auth)):
+    t,u=ctx
+    contacts=await rows(t,'business_customer_contacts',{'select':'customer_id,first_contact_at','professional_id':f'eq.{u}','order':'first_contact_at.desc','limit':'5000'})
+    ids=[x['customer_id'] for x in contacts]
+    profiles=await rows(t,'public_profiles',{'select':'id,username,display_name','id':f'in.({",".join(ids)})','limit':'5000'}) if ids else []
+    by_id={x['id']:x for x in profiles}
+    return [{**x,'profile':by_id.get(x['customer_id'],{})} for x in contacts]
+
+@router.get('/buizhub/broadcasts')
+async def buizhub_broadcasts(ctx=Depends(auth)):
+    t,u=ctx
+    return await rows(t,'business_broadcasts',{'select':'*','professional_id':f'eq.{u}','order':'created_at.desc','limit':'300'})
+
+@router.get('/buizhub/broadcast-messages')
+async def buizhub_broadcast_messages(ctx=Depends(auth)):
+    t,u=ctx
+    deliveries=await rows(t,'business_broadcast_deliveries',{'select':'id,chat_id,transaction_id,delivered_at,business_broadcasts(title,body,professional_id,created_at)','customer_id':f'eq.{u}','order':'delivered_at.desc','limit':'500'})
+    return deliveries
 
 @router.post('/buizhub/broadcasts')
 async def buizhub_broadcast(data:BusinessBroadcastCreate,ctx=Depends(auth)):
     t,u=ctx
-    allowed=await rows(t,'business_customer_contacts',{'select':'customer_id','professional_id':f'eq.{u}','customer_id':f'in.({",".join(str(x) for x in data.recipient_ids)})','limit':'100'})
+    requested=list(dict.fromkeys(str(x) for x in data.recipient_ids))
+    allowed=await rows(t,'business_customer_contacts',{'select':'customer_id','professional_id':f'eq.{u}','customer_id':f'in.({",".join(requested)})','limit':str(len(requested))})
     eligible={x['customer_id'] for x in allowed}
-    if len(eligible)!=len(set(str(x) for x in data.recipient_ids)):
+    if len(eligible)!=len(requested):
         raise HTTPException(403,'Broadcast recipients must be customers who previously initiated contact with this professional profile')
     result=await insert(t,'business_broadcasts',{'professional_id':u,'title':data.title,'body':data.body,'recipient_ids':list(eligible),'delivery_mode':'individual_business_threads'})
+    broadcast=result[0] if isinstance(result,list) and result else result
+    if broadcast and broadcast.get('id'):
+        deliveries=[]
+        for customer_id in eligible:
+            threads=await rows(t,'business_transactions',{'select':'id,chat_id','professional_id':f'eq.{u}','customer_id':f'eq.{customer_id}','order':'created_at.desc','limit':'1'})
+            deliveries.append({'broadcast_id':broadcast['id'],'professional_id':u,'customer_id':customer_id,'chat_id':threads[0].get('chat_id') if threads else None,'transaction_id':threads[0].get('id') if threads else None})
+        if deliveries: await insert(t,'business_broadcast_deliveries',deliveries)
+    return broadcast
+
+@router.get('/buizhub/transactions/{transaction_id}')
+async def buizhub_transaction_detail(transaction_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    tx=await rows(t,'business_transactions',{'select':'id,customer_id,professional_id,request_text,request_kind,budget_amount,agreed_amount,status,created_at,delivery_date,delivery_note,chat_id','id':f'eq.{transaction_id}','limit':'1'})
+    if not tx or u not in {str(tx[0]['customer_id']),str(tx[0]['professional_id'])}: raise HTTPException(404,'Business conversation not found')
+    return tx[0]
+
+@router.get('/buizhub/transactions/{transaction_id}/broadcasts')
+async def buizhub_transaction_broadcasts(transaction_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    tx=await rows(t,'business_transactions',{'select':'id,customer_id,professional_id','id':f'eq.{transaction_id}','limit':'1'})
+    if not tx or u not in {str(tx[0]['customer_id']),str(tx[0]['professional_id'])}: raise HTTPException(404,'Business conversation not found')
+    return await rows(t,'business_broadcast_deliveries',{'select':'id,chat_id,transaction_id,delivered_at,business_broadcasts(title,body,professional_id,created_at)','transaction_id':f'eq.{transaction_id}','order':'delivered_at.asc','limit':'500'})
+
+@router.patch('/buizhub/transactions/{transaction_id}')
+async def buizhub_update_transaction(transaction_id:UUID,data:BusinessTransactionUpdate,ctx=Depends(auth)):
+    from datetime import datetime,timezone
+    t,u=ctx
+    tx=await rows(t,'business_transactions',{'select':'*','id':f'eq.{transaction_id}','limit':'1'})
+    if not tx: raise HTTPException(404,'Business enquiry not found')
+    row=tx[0]; seller=str(row['professional_id'])==u; buyer=str(row['customer_id'])==u
+    if not seller and not buyer: raise HTTPException(403,'Transaction participant required')
+    status=data.status
+    if status in {'accepted','discussion','delivered','declined'} and not seller: raise HTTPException(403,'Only the professional can update this stage')
+    if status in {'received','reviewed'} and not buyer: raise HTTPException(403,'Only the customer can update this stage')
+    allowed={
+      'accepted':{'requested'},'discussion':{'accepted','discussion'},'delivered':{'discussion','accepted'},
+      'received':{'delivered'},'reviewed':{'received'},'declined':{'requested','accepted'},'cancelled':{'requested','accepted','discussion'}
+    }
+    if row['status'] not in allowed.get(status,set()): raise HTTPException(409,f'Cannot move this enquiry from {row["status"]} to {status}')
+    payload={'status':status}
+    if status=='delivered':
+      if data.agreed_amount is None or not data.delivery_date: raise HTTPException(422,'Enter the agreed price and delivery date before marking delivered')
+      payload.update({'agreed_amount':data.agreed_amount,'delivery_date':data.delivery_date,'delivery_note':data.delivery_note or '','delivered_at':datetime.now(timezone.utc).isoformat()})
+    result=await patch(t,'business_transactions',{'id':f'eq.{transaction_id}'},payload)
     return result[0] if isinstance(result,list) and result else result
+
+@router.post('/buizhub/transactions/{transaction_id}/review')
+async def buizhub_review(transaction_id:UUID,data:BusinessReviewCreate,ctx=Depends(auth)):
+    t,u=ctx
+    tx=await rows(t,'business_transactions',{'select':'id,customer_id,professional_id,status','id':f'eq.{transaction_id}','limit':'1'})
+    if not tx or str(tx[0]['customer_id'])!=u: raise HTTPException(404,'Completed customer transaction not found')
+    if tx[0]['status'] not in {'received','reviewed','completed'}: raise HTTPException(409,'Mark the order received before reviewing')
+    result=await insert(t,'business_reviews',{'transaction_id':str(transaction_id),'reviewer_id':u,'reviewee_id':tx[0]['professional_id'],'rating':data.rating,'body':data.body})
+    await patch(t,'business_transactions',{'id':f'eq.{transaction_id}'},{'status':'reviewed'})
+    return result[0] if isinstance(result,list) and result else result
+
+@router.get('/buizhub/reviews')
+async def buizhub_reviews(ctx=Depends(auth)):
+    t,u=ctx
+    return await rows(t,'business_reviews',{'select':'*','reviewee_id':f'eq.{u}','order':'created_at.desc','limit':'300'})
+
+@router.get('/buizhub/stats')
+async def buizhub_stats(ctx=Depends(auth)):
+    from datetime import datetime,timezone,timedelta
+    t,u=ctx
+    txs=await rows(t,'business_transactions',{'select':'id,status,agreed_amount,created_at','professional_id':f'eq.{u}','limit':'5000'})
+    reviews=await rows(t,'business_reviews',{'select':'rating','reviewee_id':f'eq.{u}','limit':'5000'})
+    now=datetime.now(timezone.utc)
+    def total_since(days:int):
+        since=now-timedelta(days=days)
+        return sum(float(x.get('agreed_amount') or 0) for x in txs if x.get('status') in {'received','reviewed','completed'} and datetime.fromisoformat(x['created_at'].replace('Z','+00:00'))>=since)
+    successful=[x for x in txs if x.get('status') in {'received','reviewed','completed'}]
+    failed=[x for x in txs if x.get('status') in {'declined','cancelled','issue_reported'}]
+    return {'total_transactions':len(txs),'successful_deals':len(successful),'failed_deals':len(failed),'revenue':{'weekly':total_since(7),'monthly':total_since(30),'yearly':total_since(365)},'average_rating':round(sum(x['rating'] for x in reviews)/len(reviews),2) if reviews else None,'review_count':len(reviews)}
+
+@router.post('/buizhub/posts')
+async def buizhub_create_post(data:dict,ctx=Depends(auth)):
+    t,u=ctx
+    prof=await rows(t,'business_profiles',{'select':'id,business_name','user_id':f'eq.{u}','limit':'1'})
+    if not prof: raise HTTPException(403,'Create your professional profile first')
+    body=str(data.get('body') or '').strip()
+    if not body or len(body)>10000: raise HTTPException(422,'Post text must contain 1–10000 characters')
+    post_type=data.get('post_type','normal')
+    if post_type not in {'normal','countdown'}: raise HTTPException(422,'Invalid business post type')
+    expires_at=data.get('expires_at') if post_type=='countdown' else None
+    payload={'author_id':u,'author_kind':'user','channel_id':None,'business_profile_id':prof[0]['id'],'body':body,'visibility':'global','excluded_ids':[],'post_type':post_type,'expires_at':expires_at}
+    result=await insert(t,'posts',payload)
+    return result[0] if isinstance(result,list) and result else result
+
+async def enrich_business_posts(t, user_id: str, posts: list[dict]):
+    ids=[str(p['id']) for p in posts if p.get('id')]
+    if not ids:return posts
+    likes=await rows(t,'post_engagement',{'select':'post_id,user_id','post_id':f'in.({",".join(ids)})','kind':'eq.like','limit':'10000'})
+    comments=await rows(t,'comments',{'select':'post_id','post_id':f'in.({",".join(ids)})','deleted_at':'is.null','limit':'20000'})
+    like_counts={};liked=set();comment_counts={}
+    for item in likes:
+        key=item['post_id'];like_counts[key]=like_counts.get(key,0)+1
+        if str(item.get('user_id'))==user_id:liked.add(key)
+    for item in comments:
+        key=item['post_id'];comment_counts[key]=comment_counts.get(key,0)+1
+    for post in posts:
+        post['like_count']=like_counts.get(post['id'],0);post['liked_by_me']=post['id'] in liked;post['comment_count']=comment_counts.get(post['id'],0)
+    return posts
+
+@router.get('/buizhub/my-feed')
+async def buizhub_my_feed(ctx=Depends(auth)):
+    t,u=ctx
+    prof=await rows(t,'business_profiles',{'select':'id,business_name,category','user_id':f'eq.{u}','limit':'1'})
+    if not prof:return []
+    posts=await rows(t,'posts',{'select':'*','business_profile_id':f'eq.{prof[0]["id"]}','deleted_at':'is.null','order':'created_at.desc','limit':'100'})
+    for post in posts: post['business_profile']=prof[0]
+    return await enrich_business_posts(t,u,posts)
+
+@router.get('/buizhub/feed-subscriptions')
+async def buizhub_feed_subscriptions(ctx=Depends(auth)):
+    t,u=ctx
+    return await rows(t,'business_feed_subscriptions',{'select':'professional_id,created_at','user_id':f'eq.{u}','order':'created_at.desc','limit':'5000'})
+
+@router.post('/buizhub/feed-subscriptions/{professional_id}')
+async def buizhub_add_feed_subscription(professional_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    profile=await rows(t,'business_profiles',{'select':'user_id,include_in_feed','user_id':f'eq.{professional_id}','limit':'1'})
+    if not profile or not profile[0].get('include_in_feed'): raise HTTPException(404,'This professional profile is not currently included in BuisSpace feeds')
+    if str(professional_id)==u: raise HTTPException(400,'You cannot add your own professional profile to your customer feed')
+    result=await insert(t,'business_feed_subscriptions',{'user_id':u,'professional_id':str(professional_id)})
+    return result[0] if isinstance(result,list) and result else result
+
+@router.delete('/buizhub/feed-subscriptions/{professional_id}')
+async def buizhub_remove_feed_subscription(professional_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    await gateway.request('DELETE','business_feed_subscriptions',t,params={'user_id':f'eq.{u}','professional_id':f'eq.{professional_id}'})
+    return {'status':'removed'}
+
+@router.get('/buizhub/feed')
+async def buizhub_feed(ctx=Depends(auth)):
+    t,u=ctx
+    subscriptions=await rows(t,'business_feed_subscriptions',{'select':'professional_id','user_id':f'eq.{u}','limit':'5000'})
+    professionals=[x['professional_id'] for x in subscriptions]
+    if not professionals:return []
+    profs=await rows(t,'business_profiles',{'select':'id,user_id,business_name,category','user_id':f'in.({",".join(professionals)})','include_in_feed':'eq.true','limit':'5000'})
+    ids=[x['id'] for x in profs]
+    if not ids:return []
+    posts=await rows(t,'posts',{'select':'*','business_profile_id':f'in.({",".join(ids)})','deleted_at':'is.null','order':'created_at.desc','limit':'200'})
+    by_id={x['id']:x for x in profs}
+    for post in posts: post['business_profile']=by_id.get(post.get('business_profile_id'),{})
+    return await enrich_business_posts(t,u,posts)
