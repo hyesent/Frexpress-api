@@ -1,5 +1,6 @@
 """V1 REST API. Supabase RLS remains the authorization boundary for persistent data."""
 from typing import Any
+from uuid import UUID
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from .supabase_gateway import gateway
@@ -11,12 +12,14 @@ async def auth(authorization: str=Header(...)):
     return token, await gateway.user_id(token)
 
 class ProfileCreate(BaseModel): username:str=Field(min_length=3,max_length=30,pattern=r'^[A-Za-z0-9_.]+$'); display_name:str|None=None; dob:str; age_class:str|None=None; is_private:bool=True; bio:str|None=None; web_link:str|None=None; location:str|None=None; country:str|None=None; gender:str|None=None; job:str|None=None
-class ProfilePatch(BaseModel): display_name:str|None=None; bio:str|None=None; web_link:str|None=None; location:str|None=None; country:str|None=None; gender:str|None=None; job:str|None=None; is_private:bool|None=None; liked_posts_public:bool|None=None; bookmarks_public:bool|None=None; comments_public:bool|None=None
+class ProfilePatch(BaseModel): display_name:str|None=None; bio:str|None=None; web_link:str|None=None; location:str|None=None; country:str|None=None; gender:str|None=None; job:str|None=None; is_private:bool|None=None; liked_posts_public:bool|None=None; bookmarks_public:bool|None=None; comments_public:bool|None=None; profile_visits_enabled:bool|None=None
 class FollowAction(BaseModel): target_id:str
 class BlockAction(BaseModel): target_id:str; kind:str=Field(pattern='^(soft|hard)$')
 class ChatCreate(BaseModel): kind:str=Field(pattern='^(direct|group)$'); member_ids:list[str]=Field(min_length=1,max_length=100)
 class ChatAnnouncement(BaseModel): body:str=Field(min_length=1,max_length=2000)
+class ChatMemberNickname(BaseModel): nickname:str=Field(min_length=1,max_length=40)
 class ChatRename(BaseModel): name:str=Field(min_length=1,max_length=80)
+class MessageReference(BaseModel): message_id:UUID
 class StoryCreate(BaseModel): body:str=Field(min_length=1,max_length=10000); audience_type:str=Field(pattern='^(public|private)$'); audience:dict[str,Any]=Field(default_factory=dict); ttl_seconds:int=Field(ge=1800); comments_enabled:bool=True; likes_enabled:bool=True
 class PostCreate(BaseModel): body:str=Field(min_length=1,max_length=10000); visibility:str=Field(pattern='^(friends|followers|global|custom)$'); excluded_ids:list[str]=[]; location:str|None=None; hashtags:list[str]=[]; category_pills:list[str]=[]; community_id:str|None=None; origin_group_id:str|None=None
 class BodyCreate(BaseModel): body:str=Field(min_length=1,max_length=5000)
@@ -26,10 +29,75 @@ class AnonymousMode(BaseModel): enabled:bool
 class FeedbackCreate(BaseModel): kind:str=Field(pattern='^(interested|not_interested)$')
 class QuoteCreate(BaseModel): added_text:str=Field(default='',max_length=5000)
 
+class CommunityNickname(BaseModel):
+    nickname:str|None=Field(default=None,max_length=40)
+    tag_color:str|None=Field(default=None,pattern=r'^#[0-9A-Fa-f]{6}$')
+class CommunityAdminAppointment(BaseModel):
+    user_id:UUID
+    group_id:UUID|None=None
+    position_tag:str|None=Field(default=None,max_length=60)
+    level:int=Field(default=1,ge=1,le=4)
+class CommunityAnnouncementCreate(BaseModel):
+    body:str=Field(min_length=1,max_length=4000)
+    group_id:UUID|None=None
+class CelebrityVerificationCreate(BaseModel):
+    document_refs:list[str]=Field(min_length=2,max_length=10)
+class FanAccountCreate(BaseModel):
+    celebrity_user_id:UUID
+    handle:str=Field(min_length=3,max_length=30,pattern=r'^[A-Za-z0-9_.]+$')
+
 async def rows(token, table, params=None): return await gateway.request('GET',table,token,params=params or {'select':'*'})
 async def insert(token,table,body): return await gateway.request('POST',table,token,body=body)
 async def patch(token,table,params,body): return await gateway.request('PATCH',table,token,params=params,body=body)
 async def delete(token,table,params): return await gateway.request('DELETE',table,token,params=params)
+
+async def can_manage_post(token,user_id,post_id):
+    post=await rows(token,'posts',{'select':'id,author_id,channel_id','id':f'eq.{post_id}','limit':'1'})
+    if not post: return False
+    if post[0].get('author_id')==user_id: return True
+    channel_id=post[0].get('channel_id')
+    if not channel_id: return False
+    channel=await rows(token,'channels',{'select':'creator_user_id','id':f'eq.{channel_id}','limit':'1'})
+    if channel and channel[0].get('creator_user_id')==user_id: return True
+    admins=await rows(token,'channel_admins',{'select':'user_id','channel_id':f'eq.{channel_id}','user_id':f'eq.{user_id}','limit':'1'})
+    return bool(admins)
+
+@router.post('/me/celebrity/verify')
+async def submit_celebrity_verification(data:CelebrityVerificationCreate,ctx=Depends(auth)):
+    t,u=ctx
+    refs=[x.strip() for x in data.document_refs]
+    if any(not x or len(x)>1000 for x in refs): raise HTTPException(422,'Each verification document reference must be valid')
+    existing=await gateway.service_request('GET','celebrity_verification_requests',params={'select':'id,status','user_id':f'eq.{u}','status':'eq.pending','limit':'1'})
+    if existing: raise HTTPException(409,'A celebrity verification request is already pending')
+    result=await gateway.service_request('POST','celebrity_verification_requests',body={'user_id':u,'document_refs':refs})
+    return result[0] if isinstance(result,list) and result else result
+
+@router.get('/me/celebrity/verification')
+async def celebrity_verification_status(ctx=Depends(auth)):
+    t,u=ctx
+    return await gateway.service_request('GET','celebrity_verification_requests',params={'select':'id,status,submitted_at,reviewed_at,reviewer_note','user_id':f'eq.{u}','order':'submitted_at.desc','limit':'10'})
+
+@router.get('/profiles/{user_id}/celebrity-badge')
+async def celebrity_badge(user_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    return await rows(t,'celebrity_badges',{'select':'user_id,verified_at,badge','user_id':f'eq.{user_id}','limit':'1'})
+
+@router.post('/me/fan-accounts')
+async def create_fan_account(data:FanAccountCreate,ctx=Depends(auth)):
+    t,u=ctx
+    badge=await rows(t,'celebrity_badges',{'select':'user_id','user_id':f'eq.{data.celebrity_user_id}','limit':'1'})
+    if not badge: raise HTTPException(409,'Fan accounts can only link to a verified celebrity profile')
+    return await insert(t,'fan_accounts',{'owner_user_id':u,'celebrity_user_id':str(data.celebrity_user_id),'handle':data.handle})
+
+@router.post('/fan-accounts/{fan_account_id}/approve')
+async def approve_fan_account(fan_account_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    return await gateway.rpc('approve_fan_account',t,{'p_fan_account_id':str(fan_account_id)})
+
+@router.get('/me/fan-accounts')
+async def my_fan_accounts(ctx=Depends(auth)):
+    t,u=ctx
+    return await rows(t,'fan_accounts',{'select':'id,owner_user_id,celebrity_user_id,handle,approved_at,created_at','owner_user_id':f'eq.{u}','order':'created_at.desc'})
 
 @router.post('/profile')
 async def create_profile(data:ProfileCreate,ctx=Depends(auth)):
@@ -44,17 +112,29 @@ async def update_profile(data:ProfilePatch,ctx=Depends(auth)):
 async def public_profile(user_id:str,ctx=Depends(auth)):
     t,u=ctx; return await rows(t,'public_profiles',{'select':'*','id':f'eq.{user_id}','limit':'1'})
 
+@router.post('/profiles/{user_id}/visit')
+async def record_profile_visit(user_id:str,ctx=Depends(auth)):
+    t,u=ctx
+    return await gateway.rpc('record_profile_visit',t,{'p_profile_id':user_id})
+
+@router.get('/profile/me/visitors')
+async def profile_visitors(limit:int=Query(100,ge=1,le=100),ctx=Depends(auth)):
+    t,u=ctx
+    return await rows(t,'profile_visits',{'select':'visitor_id,first_visited_at,last_visited_at,visit_count','profile_owner_id':f'eq.{u}','order':'last_visited_at.desc','limit':str(limit)})
+
 @router.post('/relationships/follow')
 async def follow(data:FollowAction,ctx=Depends(auth)):
     t,u=ctx
     if u==data.target_id: raise HTTPException(400,'Cannot follow yourself')
-    target=await rows(t,'users',{'select':'is_private','id':f'eq.{data.target_id}','limit':'1'})
-    if not target: raise HTTPException(404,'User not found')
-    state='pending' if target[0]['is_private'] else 'accepted'
-    return await insert(t,'follows',{'follower_id':u,'target_id':data.target_id,'state':state})
+    return await gateway.rpc('create_follow_request',t,{'p_target_id':data.target_id})
 @router.post('/relationships/accept-follow/{follower_id}')
 async def accept_follow(follower_id:str,ctx=Depends(auth)):
     t,u=ctx; return await gateway.rpc('accept_follow_request',t,{'p_follower_id':follower_id})
+@router.delete('/relationships/follow-requests/{follower_id}')
+async def decline_follow_request(follower_id:str,ctx=Depends(auth)):
+    t,u=ctx
+    return await delete(t,'follows',{'follower_id':f'eq.{follower_id}','target_id':f'eq.{u}','state':'eq.pending'})
+
 @router.delete('/relationships/follow/{target_id}')
 async def unfollow(target_id:str,ctx=Depends(auth)):
     t,u=ctx; return await delete(t,'follows',{'follower_id':f'eq.{u}','target_id':f'eq.{target_id}'})
@@ -63,7 +143,7 @@ async def add_friend(other_id:str,ctx=Depends(auth)):
     t,u=ctx; return await gateway.rpc('create_friendship',t,{'p_other_id':other_id})
 @router.delete('/relationships/friends/{other_id}')
 async def remove_friend(other_id:str,ctx=Depends(auth)):
-    t,u=ctx; a,b=sorted([u,other_id]); return await delete(t,'friends',{'user_a':f'eq.{a}','user_b':f'eq.{b}'})
+    t,u=ctx; return await gateway.rpc('remove_friendship',t,{'p_other_id':other_id})
 @router.post('/relationships/block')
 async def block(data:BlockAction,ctx=Depends(auth)):
     t,u=ctx
@@ -89,9 +169,8 @@ async def list_chats(ctx=Depends(auth)):
     return memberships
 @router.patch('/chats/{chat_id}/name')
 async def rename_chat(chat_id:str,data:ChatRename,ctx=Depends(auth)):
-    t,u=ctx; member=await rows(t,'chat_members',{'select':'role','chat_id':f'eq.{chat_id}','user_id':f'eq.{u}','limit':'1'})
-    if not member or member[0].get('role') not in {'owner','admin'}: raise HTTPException(403,'Only group admins can rename this chat')
-    return await patch(t,'chats',{'id':f'eq.{chat_id}'},{'name':data.name.strip()})
+    t,u=ctx
+    return await gateway.rpc('rename_group_chat',t,{'p_chat_id':chat_id,'p_name':data.name.strip()})
 
 @router.patch('/chats/{chat_id}/anonymous-mode')
 async def set_anonymous_mode(chat_id:str,data:AnonymousMode,ctx=Depends(auth)):
@@ -102,6 +181,40 @@ async def chat_members(chat_id:str,ctx=Depends(auth)):
     t,u=ctx
     if not await gateway.is_chat_member(t,chat_id,u): raise HTTPException(403,'Not a chat member')
     return await rows(t,'chat_members',{'select':'chat_id,user_id,role,joined_at','chat_id':f'eq.{chat_id}'})
+
+@router.post('/chats/{chat_id}/messages/register')
+async def register_group_message(chat_id:UUID,data:MessageReference,ctx=Depends(auth)):
+    t,u=ctx
+    return await gateway.rpc('register_group_message',t,{'p_chat_id':str(chat_id),'p_message_id':str(data.message_id)})
+
+@router.post('/chats/{chat_id}/messages/{message_id}/view')
+async def record_group_message_view(chat_id:UUID,message_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    return await gateway.rpc('record_group_message_view',t,{'p_chat_id':str(chat_id),'p_message_id':str(message_id)})
+
+@router.get('/chats/{chat_id}/messages/{message_id}/views')
+async def group_message_view_count(chat_id:UUID,message_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    return await gateway.rpc('get_group_message_view_count',t,{'p_chat_id':str(chat_id),'p_message_id':str(message_id)})
+@router.patch('/chats/{chat_id}/members/{user_id}/nickname')
+async def set_chat_member_nickname(chat_id: UUID, user_id: UUID, data: ChatMemberNickname, ctx=Depends(auth)):
+    t,u=ctx
+    if not await gateway.is_chat_member(t,str(chat_id),u):
+        raise HTTPException(403,'Not a member of this group')
+    if str(user_id) == u:
+        raise HTTPException(400,'Choose another member to nickname')
+    member=await rows(t,'chat_members',{'select':'user_id','chat_id':f'eq.{chat_id}','user_id':f'eq.{user_id}','limit':'1'})
+    if not member:
+        raise HTTPException(404,'Group member not found')
+    return await gateway.request('POST','chat_member_aliases',t,params={'on_conflict':'chat_id,owner_id,member_id'},body={'chat_id':str(chat_id),'owner_id':u,'member_id':str(user_id),'nickname':data.nickname.strip()},headers={'Prefer':'resolution=merge-duplicates,return=representation'})
+
+@router.get('/chats/{chat_id}/nicknames')
+async def get_chat_member_nicknames(chat_id: UUID, ctx=Depends(auth)):
+    t,u=ctx
+    if not await gateway.is_chat_member(t,str(chat_id),u):
+        raise HTTPException(403,'Not a member of this group')
+    return await rows(t,'chat_member_aliases',{'select':'chat_id,member_id,nickname,updated_at','chat_id':f'eq.{chat_id}','owner_id':f'eq.{u}'})
+
 @router.post('/chats/{chat_id}/members')
 async def add_chat_member(chat_id:str,data:FollowAction,ctx=Depends(auth)):
     t,u=ctx; return await gateway.rpc('add_chat_member',t,{'p_chat_id':chat_id,'p_user_id':data.target_id})
@@ -145,6 +258,16 @@ async def unlike_story(story_id:str,ctx=Depends(auth)):
 @router.post('/stories/{story_id}/comments')
 async def comment_story(story_id:str,data:BodyCreate,ctx=Depends(auth)):
     t,u=ctx; return await insert(t,'story_comments',{'story_id':story_id,'author_id':u,'body':data.body})
+@router.get('/stories/{story_id}/comments')
+async def get_story_comments(story_id:str,ctx=Depends(auth)):
+    t,u=ctx
+    return await rows(t,'story_comments',{'select':'*','story_id':f'eq.{story_id}','order':'created_at.asc'})
+
+@router.delete('/stories/{story_id}')
+async def delete_story(story_id:str,ctx=Depends(auth)):
+    t,u=ctx
+    return await delete(t,'stories',{'id':f'eq.{story_id}','author_id':f'eq.{u}'})
+
 @router.get('/stories/{story_id}/analytics')
 async def story_analytics(story_id:str,ctx=Depends(auth)):
     t,u=ctx; return await rows(t,'story_analytics',{'select':'*','story_id':f'eq.{story_id}'})
@@ -156,6 +279,34 @@ async def create_post(data:PostCreate,ctx=Depends(auth)):
 async def feed(scope:str=Query('following',pattern='^(country|world|following|friends)$'),limit:int=Query(30,ge=1,le=100),ctx=Depends(auth)):
     t,u=ctx
     return await gateway.rpc('get_feed',t,{'p_scope':scope,'p_limit':limit,'p_offset':0})
+@router.get('/posts/me/deleted')
+async def my_deleted_posts(ctx=Depends(auth)):
+    t,u=ctx
+    return await rows(t,'posts',{'select':'*','author_id':f'eq.{u}','deleted_at':'not.is.null','order':'deleted_at.desc'})
+
+@router.get('/posts/{post_id}/versions')
+async def post_versions(post_id: UUID, ctx=Depends(auth)):
+    t,u=ctx
+    if not await can_manage_post(t,u,str(post_id)): raise HTTPException(404,'Post not found')
+    owned=await rows(t,'posts',{'select':'id,author_id,created_at,edit_count','id':f'eq.{post_id}','limit':'1'})
+    if not owned: raise HTTPException(404,'Post not found')
+    return await rows(t,'post_versions',{'select':'id,post_id,body,created_at,purge_at','post_id':f'eq.{post_id}','order':'created_at.desc'})
+
+@router.post('/posts/{post_id}/rollback/{version_id}')
+async def rollback_post(post_id: UUID, version_id: UUID, ctx=Depends(auth)):
+    t,u=ctx
+    if not await can_manage_post(t,u,str(post_id)): raise HTTPException(404,'Post not found')
+    owned=await rows(t,'posts',{'select':'id,created_at,edit_count,deleted_at','id':f'eq.{post_id}','limit':'1'})
+    if not owned or owned[0].get('deleted_at'): raise HTTPException(404,'Editable post not found')
+    from datetime import datetime,timezone,timedelta
+    post=owned[0]
+    created=datetime.fromisoformat(post['created_at'].replace('Z','+00:00'))
+    if datetime.now(timezone.utc)>created+timedelta(minutes=60) or int(post.get('edit_count') or 0)>=2:
+        raise HTTPException(409,'The post rollback window or edit limit has closed')
+    versions=await rows(t,'post_versions',{'select':'body','id':f'eq.{version_id}','post_id':f'eq.{post_id}','purge_at':f'gt.{datetime.now(timezone.utc).isoformat()}','limit':'1'})
+    if not versions: raise HTTPException(404,'That version is no longer available')
+    return await patch(t,'posts',{'id':f'eq.{post_id}','deleted_at':'is.null'},{'body':versions[0]['body']})
+
 @router.get('/posts/{post_id}')
 async def get_post(post_id:str,ctx=Depends(auth)):
     t,u=ctx; result=await rows(t,'posts',{'select':'*','id':f'eq.{post_id}','deleted_at':'is.null','limit':'1'});
@@ -163,15 +314,21 @@ async def get_post(post_id:str,ctx=Depends(auth)):
     return result
 @router.patch('/posts/{post_id}')
 async def edit_post(post_id:str,data:BodyCreate,ctx=Depends(auth)):
-    t,u=ctx; return await patch(t,'posts',{'id':f'eq.{post_id}','author_id':f'eq.{u}','deleted_at':'is.null'},{'body':data.body})
+    t,u=ctx
+    if not await can_manage_post(t,u,post_id): raise HTTPException(404,'Post not found')
+    return await patch(t,'posts',{'id':f'eq.{post_id}','deleted_at':'is.null'},{'body':data.body})
 @router.delete('/posts/{post_id}')
 async def delete_post(post_id:str,ctx=Depends(auth)):
-    t,u=ctx; from datetime import datetime,timezone,timedelta
-    now=datetime.now(timezone.utc); return await patch(t,'posts',{'id':f'eq.{post_id}','author_id':f'eq.{u}'},{'deleted_at':now.isoformat(),'deleted_restorable_until':(now+timedelta(hours=24)).isoformat()})
+    t,u=ctx
+    if not await can_manage_post(t,u,post_id): raise HTTPException(404,'Post not found')
+    from datetime import datetime,timezone,timedelta
+    now=datetime.now(timezone.utc); return await patch(t,'posts',{'id':f'eq.{post_id}'},{'deleted_at':now.isoformat(),'deleted_restorable_until':(now+timedelta(hours=24)).isoformat()})
 @router.post('/posts/{post_id}/restore')
 async def restore_post(post_id:str,ctx=Depends(auth)):
-    t,u=ctx; from datetime import datetime,timezone
-    return await patch(t,'posts',{'id':f'eq.{post_id}','author_id':f'eq.{u}','deleted_restorable_until':f'gt.{datetime.now(timezone.utc).isoformat()}'},{'deleted_at':None,'deleted_restorable_until':None})
+    t,u=ctx
+    if not await can_manage_post(t,u,post_id): raise HTTPException(404,'Post not found')
+    from datetime import datetime,timezone
+    return await patch(t,'posts',{'id':f'eq.{post_id}','deleted_restorable_until':f'gt.{datetime.now(timezone.utc).isoformat()}'},{'deleted_at':None,'deleted_restorable_until':None})
 @router.post('/posts/{post_id}/engagement/{kind}')
 async def engage_post(post_id:str,kind:str,ctx=Depends(auth)):
     t,u=ctx
@@ -187,7 +344,7 @@ async def post_analytics(post_id:str,ctx=Depends(auth)):
 
 @router.get('/profile/me/views')
 async def profile_views(limit:int=Query(100,ge=1,le=100),ctx=Depends(auth)):
-    t,u=ctx; return await rows(t,'post_view_history',{'select':'post_id,first_viewed_at,last_viewed_at,posts(*)','user_id':f'eq.{u}','order':'last_viewed_at.desc','limit':str(limit)})
+    t,u=ctx; return await rows(t,'post_view_history',{'select':'post_id,first_viewed_at,last_viewed_at,recency_rank,posts(*)','user_id':f'eq.{u}','order':'recency_rank.desc','limit':str(limit)})
 
 @router.post('/posts/{post_id}/feedback')
 async def post_feedback(post_id:str,data:FeedbackCreate,ctx=Depends(auth)):
@@ -199,6 +356,21 @@ async def comment_post(post_id:str,data:BodyCreate,ctx=Depends(auth)):
 @router.get('/posts/{post_id}/comments')
 async def get_comments(post_id:str,ctx=Depends(auth)):
     t,u=ctx; return await rows(t,'comments',{'select':'*','post_id':f'eq.{post_id}','deleted_at':'is.null','order':'created_at.asc'})
+@router.patch('/comments/{comment_id}')
+async def edit_comment(comment_id:UUID,data:BodyCreate,ctx=Depends(auth)):
+    t,u=ctx
+    own=await rows(t,'comments',{'select':'id','id':f'eq.{comment_id}','author_id':f'eq.{u}','deleted_at':'is.null','limit':'1'})
+    if not own: raise HTTPException(404,'Comment not found')
+    return await patch(t,'comments',{'id':f'eq.{comment_id}','author_id':f'eq.{u}','deleted_at':'is.null'},{'body':data.body})
+
+@router.delete('/comments/{comment_id}')
+async def delete_comment(comment_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    own=await rows(t,'comments',{'select':'id','id':f'eq.{comment_id}','author_id':f'eq.{u}','deleted_at':'is.null','limit':'1'})
+    if not own: raise HTTPException(404,'Comment not found')
+    from datetime import datetime,timezone
+    return await patch(t,'comments',{'id':f'eq.{comment_id}','author_id':f'eq.{u}'},{'deleted_at':datetime.now(timezone.utc).isoformat()})
+
 @router.post('/comments/{comment_id}/likes')
 async def like_comment(comment_id:str,ctx=Depends(auth)):
     t,u=ctx; return await insert(t,'comment_likes',{'comment_id':comment_id,'user_id':u})
@@ -221,7 +393,10 @@ async def register_device(data:dict[str,Any],ctx=Depends(auth)):
     t,u=ctx
     if not data.get('device_id'): raise HTTPException(400,'device_id required')
     from datetime import datetime,timezone
-    return await gateway.request('POST','devices',t,params={'on_conflict':'user_id,device_id'},body={'user_id':u,'device_id':data['device_id'],'label':data.get('label'),'last_seen_at':datetime.now(timezone.utc).isoformat()},headers={'Prefer':'resolution=merge-duplicates,return=representation'})
+    result=await gateway.request('POST','devices',t,params={'on_conflict':'user_id,device_id'},body={'user_id':u,'device_id':data['device_id'],'label':data.get('label'),'last_seen_at':datetime.now(timezone.utc).isoformat(),'revoked_at':None},headers={'Prefer':'resolution=merge-duplicates,return=representation'})
+    row=result[0] if isinstance(result,list) and result else result
+    if row and row.get('id'): await gateway.attach_device_to_session(t,row['id'])
+    return result
 @router.get('/devices')
 async def list_devices(ctx=Depends(auth)):
     t,u=ctx; return await rows(t,'devices',{'select':'id,device_id,label,last_seen_at,revoked_at,created_at','user_id':f'eq.{u}'})
@@ -229,7 +404,9 @@ async def list_devices(ctx=Depends(auth)):
 async def revoke_device(device_pk:str,ctx=Depends(auth)):
     t,u=ctx
     from datetime import datetime,timezone
-    return await patch(t,'devices',{'id':f'eq.{device_pk}','user_id':f'eq.{u}'},{'revoked_at':datetime.now(timezone.utc).isoformat()})
+    result=await patch(t,'devices',{'id':f'eq.{device_pk}','user_id':f'eq.{u}'},{'revoked_at':datetime.now(timezone.utc).isoformat()})
+    await gateway.revoke_device_sessions(device_pk,u)
+    return result
 @router.post('/chat-requests')
 async def create_chat_request(data:FollowAction,ctx=Depends(auth)):
     t,u=ctx; return await gateway.rpc('create_chat_request',t,{'p_recipient_id':data.target_id})
@@ -240,20 +417,8 @@ async def list_chat_requests(ctx=Depends(auth)):
 @router.post('/chat-requests/{request_id}/resolve')
 async def resolve_chat_request(request_id:str,accept:bool,ctx=Depends(auth)):
     t,u=ctx
-    pending=await rows(t,'chat_requests',{'select':'*','id':f'eq.{request_id}','recipient_id':f'eq.{u}','status':'eq.pending','limit':'1'})
-    if not pending: raise HTTPException(404,'Pending chat request not found')
-    row=pending[0]
-    from datetime import datetime,timezone
-    updated=await patch(t,'chat_requests',{'id':f'eq.{request_id}','recipient_id':f'eq.{u}','status':'eq.pending'},{'status':'accepted' if accept else 'declined','resolved_at':datetime.now(timezone.utc).isoformat()})
-    if accept and updated:
-        chat_id=row.get('chat_id')
-        if not chat_id:
-            created=await gateway.rpc('create_chat_with_members',t,{'p_kind':'direct','p_member_ids':[row['sender_id'],u]})
-            chat_id=created.get('chat_id') if isinstance(created,dict) else None
-            if chat_id: await patch(t,'chat_requests',{'id':f'eq.{request_id}','recipient_id':f'eq.{u}'},{'chat_id':chat_id})
-        elif chat_id:
-            await gateway.rpc('add_chat_member',t,{'p_chat_id':chat_id,'p_user_id':u})
-    return updated
+    return await gateway.rpc('resolve_chat_request',t,{'p_request_id':request_id,'p_accept':accept})
+
 @router.get('/notifications')
 async def get_notifications(limit:int=Query(50,ge=1,le=100),ctx=Depends(auth)):
     t,u=ctx; return await rows(t,'notifications',{'select':'*','recipient_id':f'eq.{u}','order':'created_at.desc','limit':str(limit)})
@@ -270,12 +435,27 @@ async def create_community(data:dict[str,Any],ctx=Depends(auth)):
 async def create_community_group(community_id:str,data:dict[str,Any],ctx=Depends(auth)):
     t,u=ctx
     if not data.get('name'): raise HTTPException(400,'name required')
-    result=await insert(t,'community_groups',{'community_id':community_id,'name':data['name'].strip(),'parent_group_id':data.get('parent_group_id')}); return result[0] if isinstance(result,list) and result else result
+    return await insert(t,'community_groups',{'community_id':community_id,'name':data['name'],'parent_group_id':data.get('parent_group_id')})
 @router.post('/channels')
 async def create_channel(data:dict[str,Any],ctx=Depends(auth)):
     t,u=ctx
     if not data.get('business_name'): raise HTTPException(400,'business_name required')
     return await insert(t,'channels',{'business_name':data['business_name'],'creator_user_id':u,'login_phone_e164':data.get('login_phone_e164')})
+@router.post('/channels/{channel_id}/posts')
+async def create_channel_post(channel_id:UUID,data:PostCreate,ctx=Depends(auth)):
+    t,u=ctx
+    channel=await rows(t,'channels',{'select':'id,creator_user_id','id':f'eq.{channel_id}','limit':'1'})
+    if not channel: raise HTTPException(404,'Channel not found')
+    payload=data.model_dump(exclude={'community_id','origin_group_id'})
+    return await insert(t,'posts',{'author_id':channel[0]['creator_user_id'],'author_kind':'channel','channel_id':str(channel_id),**payload})
+
+@router.delete('/channels/{channel_id}/admins/{user_id}')
+async def remove_channel_admin(channel_id:UUID,user_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    owner=await rows(t,'channels',{'select':'creator_user_id','id':f'eq.{channel_id}','limit':'1'})
+    if not owner or owner[0]['creator_user_id']!=u: raise HTTPException(403,'Only the channel owner can remove admins')
+    return await delete(t,'channel_admins',{'channel_id':f'eq.{channel_id}','user_id':f'eq.{user_id}'})
+
 @router.post('/channels/{channel_id}/admins')
 async def add_channel_admin(channel_id:str,data:FollowAction,ctx=Depends(auth)):
     t,u=ctx; return await insert(t,'channel_admins',{'channel_id':channel_id,'user_id':data.target_id,'role':'admin'})
@@ -285,6 +465,36 @@ async def add_comment_allowlist(post_id:str,data:FollowAction,ctx=Depends(auth))
 @router.delete('/posts/{post_id}/comment-allowlist/{user_id}')
 async def remove_comment_allowlist(post_id:str,user_id:str,ctx=Depends(auth)):
     t,u=ctx; return await delete(t,'comment_allowlist',{'post_id':f'eq.{post_id}','user_id':f'eq.{user_id}'})
+
+@router.patch('/community-groups/{group_id}/nickname')
+async def set_community_nickname(group_id:UUID,data:CommunityNickname,ctx=Depends(auth)):
+    t,u=ctx
+    return await gateway.rpc('set_community_group_nickname',t,{'p_group_id':str(group_id),'p_nickname':data.nickname,'p_tag_color':data.tag_color})
+
+@router.post('/communities/{community_id}/admins')
+async def appoint_community_admin(community_id:UUID,data:CommunityAdminAppointment,ctx=Depends(auth)):
+    t,u=ctx
+    return await gateway.rpc('appoint_community_group_admin',t,{'p_community_id':str(community_id),'p_group_id':str(data.group_id) if data.group_id else None,'p_user_id':str(data.user_id),'p_position_tag':data.position_tag or '', 'p_level':data.level})
+
+@router.get('/communities/{community_id}/admins')
+async def list_community_admins(community_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    return await rows(t,'community_admins',{'select':'id,community_id,group_id,user_id,position_tag,level,appointed_by,created_at','community_id':f'eq.{community_id}','order':'level.asc,created_at.asc'})
+
+@router.delete('/communities/admins/{admin_id}')
+async def remove_community_admin(admin_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    return await gateway.rpc('remove_community_group_admin',t,{'p_admin_id':str(admin_id)})
+
+@router.get('/communities/{community_id}/announcements')
+async def get_community_announcements(community_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    return await rows(t,'community_announcements',{'select':'*','community_id':f'eq.{community_id}','order':'created_at.desc'})
+
+@router.post('/communities/{community_id}/announcements')
+async def create_community_announcement(community_id:UUID,data:CommunityAnnouncementCreate,ctx=Depends(auth)):
+    t,u=ctx
+    return await insert(t,'community_announcements',{'community_id':str(community_id),'group_id':str(data.group_id) if data.group_id else None,'author_id':u,'body':data.body.strip()})
 
 @router.get('/channels')
 async def channels(ctx=Depends(auth)):
@@ -298,3 +508,109 @@ async def communities(ctx=Depends(auth)):
 @router.get('/communities/{community_id}/groups')
 async def community_groups(community_id:str,ctx=Depends(auth)):
     t,u=ctx; return await rows(t,'community_groups',{'select':'*','community_id':f'eq.{community_id}','order':'created_at.asc'})
+
+@router.post('/community-groups/{group_id}/join')
+async def join_community_group(group_id: UUID, ctx=Depends(auth)):
+    t,u=ctx
+    return await gateway.rpc('join_community_group',t,{'p_group_id':str(group_id)})
+
+@router.delete('/community-groups/{group_id}/leave')
+async def leave_community_group(group_id: UUID, ctx=Depends(auth)):
+    t,u=ctx
+    return await gateway.rpc('leave_community_group',t,{'p_group_id':str(group_id)})
+
+@router.get('/community-groups/{group_id}/members')
+async def community_group_members(group_id: UUID, ctx=Depends(auth)):
+    t,u=ctx
+    group=await rows(t,'community_groups',{'select':'id','id':f'eq.{group_id}','limit':'1'})
+    if not group: raise HTTPException(404,'Community group not found')
+    return await rows(t,'community_group_members',{'select':'group_id,user_id,nickname,tag_color,joined_at','group_id':f'eq.{group_id}'})
+
+
+# BuizHub: professional identity and business-only conversations are separate from ordinary Chats.
+class BuizProfileUpsert(BaseModel):
+    bio: str = Field(default='', max_length=1500)
+    skills: list[str] = Field(default_factory=list, max_length=5)
+    portfolio_url: str | None = Field(default=None, max_length=500)
+class BuizListingCreate(BaseModel):
+    title: str = Field(min_length=2, max_length=120)
+    description: str = Field(min_length=1, max_length=4000)
+    kind: str = Field(pattern='^(service|product)$')
+    price_amount: float | None = Field(default=None, ge=0)
+class BusinessTransactionCreate(BaseModel):
+    professional_id: UUID
+    listing_id: UUID | None = None
+    request_text: str = Field(min_length=1, max_length=4000)
+    budget_amount: float | None = Field(default=None, ge=0)
+class BusinessBroadcastCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+    body: str = Field(min_length=1, max_length=2000)
+    recipient_ids: list[UUID] = Field(min_length=1, max_length=100)
+
+@router.get('/buizhub/me')
+async def buizhub_my_profile(ctx=Depends(auth)):
+    t,u=ctx
+    data=await rows(t,'business_profiles',{'select':'*','user_id':f'eq.{u}','limit':'1'})
+    return data[0] if data else None
+
+@router.put('/buizhub/me')
+async def buizhub_upsert_profile(data:BuizProfileUpsert,ctx=Depends(auth)):
+    t,u=ctx
+    skills=list(dict.fromkeys(x.strip() for x in data.skills if x.strip()))[:5]
+    if data.portfolio_url and not data.portfolio_url.startswith(('https://','http://')):
+        raise HTTPException(422,'Portfolio URL must use HTTP or HTTPS')
+    existing=await rows(t,'business_profiles',{'select':'id','user_id':f'eq.{u}','limit':'1'})
+    payload={'user_id':u,'bio':data.bio,'skills':skills,'portfolio_url':data.portfolio_url}
+    if existing:
+        result=await patch(t,'business_profiles',{'user_id':f'eq.{u}'},payload)
+        return result[0] if result else payload
+    result=await insert(t,'business_profiles',payload)
+    return result[0] if isinstance(result,list) and result else result
+
+@router.get('/buizhub/gigs')
+async def buizhub_listings(q:str|None=None,ctx=Depends(auth)):
+    t,u=ctx
+    params={'select':'*,business_profiles!inner(user_id,bio)','status':'eq.active','order':'created_at.desc','limit':'60'}
+    data=await rows(t,'business_listings',params)
+    if q:
+        term=q.casefold()
+        data=[x for x in data if term in (x.get('title','')+' '+x.get('description','')).casefold()]
+    return data
+
+@router.post('/buizhub/gigs')
+async def buizhub_create_listing(data:BuizListingCreate,ctx=Depends(auth)):
+    t,u=ctx
+    profile=await rows(t,'business_profiles',{'select':'user_id','user_id':f'eq.{u}','limit':'1'})
+    if not profile: raise HTTPException(403,'Create your professional profile before publishing a BuizHub listing')
+    result=await insert(t,'business_listings',{'user_id':u,'title':data.title,'description':data.description,'kind':data.kind,'price_amount':data.price_amount})
+    return result[0] if isinstance(result,list) and result else result
+
+@router.get('/buizhub/transactions')
+async def buizhub_transactions(ctx=Depends(auth)):
+    t,u=ctx
+    return await rows(t,'business_transaction_members',{'select':'transaction_id,business_transactions(*)','user_id':f'eq.{u}','order':'created_at.desc','limit':'100'})
+
+@router.post('/buizhub/transactions')
+async def buizhub_create_transaction(data:BusinessTransactionCreate,ctx=Depends(auth)):
+    t,u=ctx
+    if str(data.professional_id)==u: raise HTTPException(400,'You cannot open a transaction with your own professional profile')
+    prof=await rows(t,'business_profiles',{'select':'user_id','user_id':f'eq.{data.professional_id}','limit':'1'})
+    if not prof: raise HTTPException(404,'Professional profile not found')
+    result=await insert(t,'business_transactions',{'customer_id':u,'professional_id':str(data.professional_id),'listing_id':str(data.listing_id) if data.listing_id else None,'request_text':data.request_text,'budget_amount':data.budget_amount,'status':'requested'})
+    tx=result[0] if isinstance(result,list) else result
+    return tx
+
+@router.get('/buizhub/inbox')
+async def buizhub_inbox(ctx=Depends(auth)):
+    t,u=ctx
+    return await rows(t,'business_transaction_members',{'select':'transaction_id,business_transactions(id,customer_id,professional_id,status,request_text,created_at)','user_id':f'eq.{u}','order':'created_at.desc','limit':'100'})
+
+@router.post('/buizhub/broadcasts')
+async def buizhub_broadcast(data:BusinessBroadcastCreate,ctx=Depends(auth)):
+    t,u=ctx
+    allowed=await rows(t,'business_customer_contacts',{'select':'customer_id','professional_id':f'eq.{u}','customer_id':f'in.({",".join(str(x) for x in data.recipient_ids)})','limit':'100'})
+    eligible={x['customer_id'] for x in allowed}
+    if len(eligible)!=len(set(str(x) for x in data.recipient_ids)):
+        raise HTTPException(403,'Broadcast recipients must be customers who previously initiated contact with this professional profile')
+    result=await insert(t,'business_broadcasts',{'professional_id':u,'title':data.title,'body':data.body,'recipient_ids':list(eligible),'delivery_mode':'individual_business_threads'})
+    return result[0] if isinstance(result,list) and result else result

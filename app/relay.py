@@ -9,21 +9,25 @@ from .config import settings
 class InMemoryRelay:
     def __init__(self) -> None:
         self.rooms: dict[str, set[WebSocket]] = defaultdict(set)
+        self.socket_users: dict[WebSocket, str] = {}
         self.seen: dict[str, float] = {}
+        self.message_origins: dict[str, tuple[str, float]] = {}
         self.lock = asyncio.Lock()
 
-    async def connect(self, chat_id: str, socket: WebSocket) -> None:
+    async def connect(self, chat_id: str, socket: WebSocket, user_id: str | None = None) -> None:
         await socket.accept()
         async with self.lock:
             self.rooms[chat_id].add(socket)
+            if user_id: self.socket_users[socket]=user_id
 
     async def disconnect(self, chat_id: str, socket: WebSocket) -> None:
         async with self.lock:
             self.rooms[chat_id].discard(socket)
+            self.socket_users.pop(socket,None)
             if not self.rooms[chat_id]:
                 self.rooms.pop(chat_id, None)
 
-    async def publish(self, chat_id: str, sender_socket: WebSocket, raw: str, sender_id: str | None = None, allow_anonymous: bool = False) -> bool:
+    async def publish(self, chat_id: str, sender_socket: WebSocket, raw: str, sender_id: str | None = None, allow_anonymous: bool = False, blocked_user_ids: set[str] | None = None) -> bool:
         if len(raw.encode("utf-8")) > settings.max_message_bytes:
             await sender_socket.send_json({"type": "error", "code": "message_too_large"})
             return False
@@ -48,11 +52,33 @@ class InMemoryRelay:
                 return False
             outbound_typing = {"type": "typing", "sender_id": sender_id, "active": packet["active"]}
             async with self.lock:
-                recipients = list(self.rooms.get(chat_id, set()))
+                recipients = [ws for ws in self.rooms.get(chat_id, set()) if self.socket_users.get(ws) not in (blocked_user_ids or set())]
             for recipient in recipients:
                 if recipient is not sender_socket:
                     try: await recipient.send_json(outbound_typing)
                     except Exception: await self.disconnect(chat_id, recipient)
+            return True
+        if packet_type in {"delivered", "read", "expired"}:
+            message_id = packet.get("message_id")
+            if not isinstance(message_id, str) or not message_id or len(message_id) > 128:
+                await sender_socket.send_json({"type": "error", "code": "invalid_receipt"})
+                return False
+            origin = self.message_origins.get(f"{chat_id}:{message_id}")
+            if not origin or origin[1] <= time.monotonic() or not sender_id:
+                return False
+            origin_user = origin[0]
+            if sender_id == origin_user:
+                return False
+            async with self.lock:
+                recipients = [ws for ws in self.rooms.get(chat_id, set()) if self.socket_users.get(ws) == origin_user]
+            event = {"type": packet_type, "message_id": message_id, "reader_id": sender_id}
+            if packet_type == "read" and isinstance(packet.get("view_count"), int) and 1 <= packet["view_count"] <= 3:
+                event["view_count"] = packet["view_count"]
+            for recipient in recipients:
+                try:
+                    await recipient.send_json(event)
+                except Exception:
+                    await self.disconnect(chat_id, recipient)
             return True
         if packet_type == "reaction":
             message_id = packet.get("message_id")
@@ -64,7 +90,7 @@ class InMemoryRelay:
                 return False
             outbound_reaction = {"type": "reaction", "message_id": message_id, "reaction": reaction, "action": action, "sender_id": sender_id}
             async with self.lock:
-                recipients = list(self.rooms.get(chat_id, set()))
+                recipients = [ws for ws in self.rooms.get(chat_id, set()) if self.socket_users.get(ws) not in (blocked_user_ids or set())]
             for recipient in recipients:
                 if recipient is sender_socket:
                     continue
@@ -92,13 +118,22 @@ class InMemoryRelay:
         if not isinstance(msg_id, str) or not valid_cipher or not isinstance(epoch, int):
             await sender_socket.send_json({"type": "error", "code": "invalid_envelope"})
             return False
+        try:
+            import uuid
+            uuid.UUID(msg_id)
+        except (ValueError, TypeError, AttributeError):
+            await sender_socket.send_json({"type": "error", "code": "message_id_must_be_uuid"})
+            return False
         now = time.monotonic()
         self.seen = {key: expiry for key, expiry in self.seen.items() if expiry > now}
+        self.message_origins = {key: value for key, value in self.message_origins.items() if value[1] > now}
         dedupe_key = f"{chat_id}:{msg_id}"
         if dedupe_key in self.seen:
             await sender_socket.send_json({"type": "ack", "message_id": msg_id, "duplicate": True})
             return False
         self.seen[dedupe_key] = now + settings.dedupe_ttl_seconds
+        if sender_id:
+            self.message_origins[dedupe_key] = (sender_id, now + settings.dedupe_ttl_seconds)
         outbound = {"type": "message", "message_id": msg_id, "ciphertext": ciphertext, "ciphertexts": ciphertexts, "epoch": epoch, "payload_kind": packet.get("payload_kind","text"), "anonymous": anonymous}
         if anonymous and isinstance(ciphertexts, dict):
             sender_public_key = packet.get("sender_public_key")
@@ -109,7 +144,7 @@ class InMemoryRelay:
         if not anonymous:
             outbound["sender_id"] = sender_id
         async with self.lock:
-            recipients = list(self.rooms.get(chat_id, set()))
+            recipients = [ws for ws in self.rooms.get(chat_id, set()) if self.socket_users.get(ws) not in (blocked_user_ids or set())]
         failed = []
         for recipient in recipients:
             if recipient is sender_socket:

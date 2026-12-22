@@ -38,6 +38,7 @@ class Space:
     subscriptions: dict[str, set[str]] = field(default_factory=dict)
     ptt_state: dict[str, Any] = field(default_factory=lambda: {"active_speaker": None, "queue": [], "grants": [], "updated_at": None})
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    last_activity: float = field(default_factory=time.time)
 
 class SpacesHub:
     def __init__(self):
@@ -53,13 +54,22 @@ class SpacesHub:
                 expired.append(uid)
         if expired:
             s.ptt_state["grants"]=[g for g in s.ptt_state["grants"] if g["speaker_id"] not in expired]
-            if s.ptt_state["active_speaker"] in expired: s.ptt_state["active_speaker"]=None
+            s.ptt_state["queue"]=[uid for uid in s.ptt_state["queue"] if uid not in expired]
+            if s.ptt_state["active_speaker"] in expired:
+                s.ptt_state["active_speaker"]=s.ptt_state["queue"].pop(0) if s.ptt_state["queue"] else None
             s.ptt_state["updated_at"]=datetime.now(timezone.utc).isoformat()
 
+    def prune_idle(self, idle_seconds: int = 1800):
+        now=time.time()
+        for sid,s in list(self.spaces.items()):
+            if not s.sockets and now-s.last_activity>idle_seconds:
+                self.spaces.pop(sid,None)
+
     def get(self, space_id: str) -> Space:
+        self.prune_idle()
         s=self.spaces.get(space_id)
         if not s: raise KeyError("Space not found or no longer active")
-        self._expire(s); return s
+        s.last_activity=time.time(); self._expire(s); return s
 
     def can_speak(self,s:Space,uid:str)->bool:
         self._expire(s); p=s.participants.get(uid)
@@ -69,6 +79,7 @@ class SpacesHub:
         return uid==s.owner_id or uid in s.designated_speakers or p.role=="temp_speaker"
 
     async def create(self,uid:str,room_type:str,title:str,is_public:bool,invited:list[str],speakers:list[str],host_start_at:str|None):
+        self.prune_idle()
         if room_type not in ROOM_TYPES: raise ValueError("Unsupported room type")
         if room_type=="private": is_public=False
         if room_type=="public": is_public=True
@@ -98,6 +109,7 @@ class SpacesHub:
         return max(0,int((datetime.now(timezone.utc)-anchor.astimezone(timezone.utc)).total_seconds()*1000))
 
     async def broadcast(self,s:Space,event:dict[str,Any],exclude:str|None=None):
+        s.last_activity=time.time()
         dead=[]
         for uid,socks in list(s.sockets.items()):
             if uid==exclude: continue
@@ -108,6 +120,7 @@ class SpacesHub:
 
     async def connect(self,s:Space,uid:str,ws:WebSocket):
         await ws.accept()
+        s.last_activity=time.time()
         async with s.lock:
             if uid not in s.participants: raise PermissionError("Join the Space before opening its socket")
             s.sockets.setdefault(uid,set()).add(ws)
@@ -115,9 +128,19 @@ class SpacesHub:
         await self.broadcast(s,{"type":"participant_joined","user_id":uid},exclude=uid)
 
     async def disconnect(self,s:Space,uid:str,ws:WebSocket):
+        changed=False
         async with s.lock:
             s.sockets.get(uid,set()).discard(ws)
-            if not s.sockets.get(uid): s.sockets.pop(uid,None)
+            if not s.sockets.get(uid):
+                s.sockets.pop(uid,None)
+                if s.ptt_state.get("active_speaker")==uid:
+                    s.ptt_state["active_speaker"]=s.ptt_state["queue"].pop(0) if s.ptt_state["queue"] else None
+                    changed=True
+                if uid in s.ptt_state["queue"]:
+                    s.ptt_state["queue"].remove(uid); changed=True
+            s.last_activity=time.time()
+            if changed: s.ptt_state["updated_at"]=datetime.now(timezone.utc).isoformat()
+        if changed: await self.broadcast(s,{"type":"ptt_state","ptt_state":s.ptt_state})
 
     async def join(self,s:Space,uid:str):
         if uid not in s.participants:
@@ -159,6 +182,7 @@ class SpacesHub:
         return {"status":"revoked","user_id":target}
 
     async def audio_unit(self,s:Space,uid:str,packet:dict[str,Any]):
+        s.last_activity=time.time()
         if not self.can_speak(s,uid): raise PermissionError("Speaking permission is not active")
         if s.ptt_state.get("active_speaker") != uid: raise PermissionError("Press-to-talk must be active before sending an audio unit")
         required={"unit_id","room_timer_position","seq","timestamp","duration_ms","codec","ciphertext"}
