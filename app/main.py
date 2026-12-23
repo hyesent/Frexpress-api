@@ -12,7 +12,7 @@ app.add_middleware(CORSMiddleware,allow_origins=settings.origins,allow_credentia
 app.include_router(router)
 app.include_router(auth_router)
 @app.get('/health')
-async def health(): return {'status':'ok','service':'frexpress-v1.2','message_content_persistence':False,'chat_read_receipt_metadata':True,'relay_mode':'in-memory'}
+async def health(): return {'status':'ok','service':'frexpress-v1.2','message_content_persistence':False,'chat_read_receipt_metadata':True,'relay_mode':'in-memory','spaces_state_scope':'single-process','spaces_audio_persistence':False}
 @app.websocket('/relay/chats/{chat_id}')
 async def chat_relay(socket:WebSocket,chat_id:str,token:str=Query(...,min_length=20)):
     try:
@@ -32,12 +32,25 @@ async def chat_relay(socket:WebSocket,chat_id:str,token:str=Query(...,min_length
             except Exception:
                 await socket.send_json({'type':'error','code':'interaction_check_unavailable'})
                 continue
-            accepted=await relay.publish(chat_id,socket,raw,uid,anonymous_enabled,blocked_ids)
-            # Register only opaque UUID metadata after a valid envelope was relayed. Never store payload/ciphertext.
-            if accepted and chat_meta and chat_meta.get('kind')=='group':
-                packet={}
+            packet={}
+            try: packet=__import__('json').loads(raw)
+            except Exception: packet={}
+            # Restore author-only mutation authority from opaque database metadata after a relay restart.
+            if packet.get('type') in {'edit','delete'} and packet.get('message_id'):
                 try:
-                    packet=__import__('json').loads(raw)
+                    origin=await gateway.rpc('get_relay_message_origin',token,{'p_chat_id':chat_id,'p_msg_id':packet['message_id']})
+                    if origin==uid: relay.remember_origin(chat_id,packet['message_id'],uid)
+                except Exception:
+                    pass  # Recent messages still have the process-local author reference.
+            accepted=await relay.publish(chat_id,socket,raw,uid,anonymous_enabled,blocked_ids,allow_edit=bool(chat_meta and chat_meta.get('kind')!='business'))
+            # Persist only opaque author/message identifiers, never message bodies, attachments or ciphertext.
+            if accepted and packet.get('type','message')=='message' and packet.get('message_id'):
+                try:
+                    await gateway.rpc('register_relay_message_ref',token,{'p_chat_id':chat_id,'p_msg_id':packet['message_id']})
+                except Exception:
+                    await socket.send_json({'type':'origin_reference_unavailable','message_id':packet.get('message_id')})
+            if accepted and chat_meta and chat_meta.get('kind')=='group':
+                try:
                     await gateway.rpc('register_group_message',token,{'p_chat_id':chat_id,'p_message_id':packet['message_id']})
                 except Exception:
                     await socket.send_json({'type':'view_count_unavailable','message_id':packet.get('message_id')})
@@ -58,7 +71,7 @@ class SpaceCreate(BaseModel):
     title: str = Field(default='Live Space', min_length=1, max_length=120)
     is_public: bool = False
     invited_ids: list[str] = Field(default_factory=list, max_length=500)
-    designated_speakers: list[str] = Field(default_factory=list, max_length=100)
+    designated_speakers: list[str] = Field(default_factory=list, max_length=1000)
     host_start_at: str | None = None
 
 class SpeakerGrant(BaseModel):
@@ -191,9 +204,27 @@ async def spaces_signaling(socket:WebSocket,space_id:str,token:str=Query(...,min
                     elif uid in s.ptt_state['queue']: s.ptt_state['queue'].remove(uid)
                     s.ptt_state['updated_at']=datetime.now(timezone.utc).isoformat()
                 await hub.broadcast(s,{'type':'ptt_state','ptt_state':s.ptt_state})
+            elif kind=='key_hello':
+                public_jwk=msg.get('public_jwk')
+                if not isinstance(public_jwk,dict) or public_jwk.get('kty')!='EC' or public_jwk.get('crv')!='P-256' or not all(isinstance(public_jwk.get(k),str) for k in ('x','y')):
+                    await socket.send_json({'type':'error','code':'invalid_ephemeral_public_key'}); continue
+                existing=[{'user_id':peer_id,'public_jwk':peer_key} for peer_id,peer_key in s.public_keys.items() if peer_id!=uid]
+                s.public_keys[uid]=public_jwk
+                for peer in existing:
+                    await socket.send_json({'type':'peer_key',**peer})
+                await hub.broadcast(s,{'type':'peer_key','user_id':uid,'public_jwk':public_jwk},exclude=uid)
+            elif kind=='key_share':
+                target=msg.get('to_user_id'); iv=msg.get('iv'); ciphertext=msg.get('ciphertext')
+                if target not in s.participants or not isinstance(iv,str) or len(iv)>64 or not isinstance(ciphertext,str) or len(ciphertext)>512:
+                    await socket.send_json({'type':'error','code':'invalid_key_share'}); continue
+                if uid!=s.owner_id:
+                    await socket.send_json({'type':'error','code':'only_host_can_share_room_key'}); continue
+                for peer_socket in list(s.sockets.get(target,set())):
+                    try: await peer_socket.send_json({'type':'key_share','from_user_id':uid,'iv':iv,'ciphertext':ciphertext})
+                    except Exception: pass
             elif kind=='subscribe_speakers':
                 ids=msg.get('speaker_ids',[])
-                if not isinstance(ids,list) or len(ids)>500 or any(not isinstance(x,str) for x in ids):
+                if not isinstance(ids,list) or len(ids)>5000 or any(not isinstance(x,str) for x in ids):
                     await socket.send_json({'type':'error','code':'invalid_subscription'}); continue
                 s.subscriptions[uid]=set(ids)
                 await socket.send_json({'type':'subscription_updated','speaker_ids':ids})
@@ -212,7 +243,7 @@ async def spaces_signaling(socket:WebSocket,space_id:str,token:str=Query(...,min
 async def spaces_audio_relay(socket:WebSocket,space_id:str,token:str=Query(...,min_length=20)):
     try:
         uid=await gateway.user_id(token); s=hub.get(space_id)
-        await hub.connect(s,uid,socket)
+        await hub.connect(s,uid,socket,audio=True)
         await socket.send_json({'type':'relay_ready','space_id':space_id,'max_unit_bytes':256*1024})
         while True:
             packet=await socket.receive_json(); s.last_activity=__import__('time').time()
@@ -228,7 +259,7 @@ async def spaces_audio_relay(socket:WebSocket,space_id:str,token:str=Query(...,m
         except Exception: pass
     finally:
         try:
-            if 's' in locals() and 'uid' in locals(): await hub.disconnect(s,uid,socket)
+            if 's' in locals() and 'uid' in locals(): await hub.disconnect(s,uid,socket,audio=True)
         except Exception: pass
 
 # BuizHub 1:1 WebRTC signaling only. SDP/ICE is transient; media must remain on the peers.
@@ -250,11 +281,15 @@ async def buizhub_peer_call(socket: WebSocket, transaction_id: str, token: str =
         if uid in peers:
             await socket.close(code=4409, reason='This user already has an active call connection')
             return
+        if len(peers) >= 2:
+            await socket.close(code=4403, reason='Business video calls are one-to-one')
+            return
         await socket.accept()
+        existing_peers = list(peers.items())
         peers[uid] = socket
-        for other_id, other in list(peers.items()):
-            if other_id != uid:
-                await other.send_json({'type': 'peer-joined'})
+        for other_id, other in existing_peers:
+            await other.send_json({'type': 'peer-joined', 'from': uid})
+            await socket.send_json({'type': 'peer-present', 'from': other_id})
         while True:
             packet = await socket.receive_json()
             kind = packet.get('type')

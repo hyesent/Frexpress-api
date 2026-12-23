@@ -11,8 +11,12 @@ class InMemoryRelay:
         self.rooms: dict[str, set[WebSocket]] = defaultdict(set)
         self.socket_users: dict[WebSocket, str] = {}
         self.seen: dict[str, float] = {}
-        self.message_origins: dict[str, tuple[str, float]] = {}
+        self.message_origins: dict[str, tuple[str, float, float]] = {}
         self.lock = asyncio.Lock()
+
+    def remember_origin(self, chat_id: str, message_id: str, sender_id: str) -> None:
+        now=time.monotonic()
+        self.message_origins[f"{chat_id}:{message_id}"]=(sender_id,now+30*24*60*60,now+settings.dedupe_ttl_seconds)
 
     async def connect(self, chat_id: str, socket: WebSocket, user_id: str | None = None) -> None:
         await socket.accept()
@@ -27,7 +31,7 @@ class InMemoryRelay:
             if not self.rooms[chat_id]:
                 self.rooms.pop(chat_id, None)
 
-    async def publish(self, chat_id: str, sender_socket: WebSocket, raw: str, sender_id: str | None = None, allow_anonymous: bool = False, blocked_user_ids: set[str] | None = None) -> bool:
+    async def publish(self, chat_id: str, sender_socket: WebSocket, raw: str, sender_id: str | None = None, allow_anonymous: bool = False, blocked_user_ids: set[str] | None = None, allow_edit: bool = True) -> bool:
         if len(raw.encode("utf-8")) > settings.max_message_bytes:
             await sender_socket.send_json({"type": "error", "code": "message_too_large"})
             return False
@@ -58,13 +62,43 @@ class InMemoryRelay:
                     try: await recipient.send_json(outbound_typing)
                     except Exception: await self.disconnect(chat_id, recipient)
             return True
+        if packet_type in {"edit", "delete"}:
+            message_id = packet.get("message_id")
+            if not isinstance(message_id, str) or not message_id or len(message_id) > 128 or not sender_id:
+                await sender_socket.send_json({"type": "error", "code": "invalid_message_mutation"})
+                return False
+            origin = self.message_origins.get(f"{chat_id}:{message_id}")
+            if not origin or origin[0] != sender_id:
+                await sender_socket.send_json({"type": "error", "code": "message_author_required"})
+                return False
+            if packet_type == "edit":
+                if not allow_edit:
+                    await sender_socket.send_json({"type": "error", "code": "business_messages_are_delete_only"})
+                    return False
+                ciphertexts = packet.get("ciphertexts")
+                epoch = packet.get("epoch", 0)
+                if not isinstance(ciphertexts, dict) or not ciphertexts or not all(isinstance(k, str) and isinstance(v, str) for k, v in ciphertexts.items()) or not isinstance(epoch, int):
+                    await sender_socket.send_json({"type": "error", "code": "invalid_edit_envelope"})
+                    return False
+                outbound = {"type": "edit", "message_id": message_id, "ciphertexts": ciphertexts, "epoch": epoch, "sender_id": sender_id}
+            else:
+                outbound = {"type": "deleted", "message_id": message_id, "sender_id": sender_id}
+            async with self.lock:
+                recipients = [ws for ws in self.rooms.get(chat_id, set()) if self.socket_users.get(ws) not in (blocked_user_ids or set())]
+            for recipient in recipients:
+                try:
+                    await recipient.send_json(outbound)
+                except Exception:
+                    await self.disconnect(chat_id, recipient)
+            await sender_socket.send_json({"type": f"{packet_type}_ack", "message_id": message_id})
+            return True
         if packet_type in {"delivered", "read", "expired"}:
             message_id = packet.get("message_id")
             if not isinstance(message_id, str) or not message_id or len(message_id) > 128:
                 await sender_socket.send_json({"type": "error", "code": "invalid_receipt"})
                 return False
             origin = self.message_origins.get(f"{chat_id}:{message_id}")
-            if not origin or origin[1] <= time.monotonic() or not sender_id:
+            if not origin or origin[2] <= time.monotonic() or not sender_id:
                 return False
             origin_user = origin[0]
             if sender_id == origin_user:
@@ -133,7 +167,7 @@ class InMemoryRelay:
             return False
         self.seen[dedupe_key] = now + settings.dedupe_ttl_seconds
         if sender_id:
-            self.message_origins[dedupe_key] = (sender_id, now + settings.dedupe_ttl_seconds)
+            self.remember_origin(chat_id,msg_id,sender_id)
         outbound = {"type": "message", "message_id": msg_id, "ciphertext": ciphertext, "ciphertexts": ciphertexts, "epoch": epoch, "payload_kind": packet.get("payload_kind","text"), "anonymous": anonymous}
         if anonymous and isinstance(ciphertexts, dict):
             sender_public_key = packet.get("sender_public_key")

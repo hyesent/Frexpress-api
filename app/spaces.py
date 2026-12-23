@@ -12,6 +12,7 @@ from fastapi import WebSocket
 ROOM_TYPES = {"private", "open", "public", "multi_speaker"}
 MAX_UNIT_BYTES = 256 * 1024
 MAX_DURATION_MS = 120_000
+MAX_SPACE_PARTICIPANTS = 5000
 
 @dataclass
 class Participant:
@@ -34,8 +35,12 @@ class Space:
     designated_speakers: set[str] = field(default_factory=set)
     participants: dict[str, Participant] = field(default_factory=dict)
     requests: dict[str, str] = field(default_factory=dict)
-    sockets: dict[str, set[WebSocket]] = field(default_factory=dict)
+    sockets: dict[str, set[WebSocket]] = field(default_factory=dict)  # signaling sockets only
+    audio_sockets: dict[str, set[WebSocket]] = field(default_factory=dict)
     subscriptions: dict[str, set[str]] = field(default_factory=dict)
+    public_keys: dict[str, dict[str, Any]] = field(default_factory=dict)
+    seen_audio_units: dict[str, float] = field(default_factory=dict)
+    last_audio_seq: dict[str, int] = field(default_factory=dict)
     ptt_state: dict[str, Any] = field(default_factory=lambda: {"active_speaker": None, "queue": [], "grants": [], "updated_at": None})
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_activity: float = field(default_factory=time.time)
@@ -62,7 +67,7 @@ class SpacesHub:
     def prune_idle(self, idle_seconds: int = 1800):
         now=time.time()
         for sid,s in list(self.spaces.items()):
-            if not s.sockets and now-s.last_activity>idle_seconds:
+            if not s.sockets and not s.audio_sockets and now-s.last_activity>idle_seconds:
                 self.spaces.pop(sid,None)
 
     def get(self, space_id: str) -> Space:
@@ -118,21 +123,24 @@ class SpacesHub:
                 except Exception: dead.append((uid,ws))
         for uid,ws in dead: await self.disconnect(s,uid,ws)
 
-    async def connect(self,s:Space,uid:str,ws:WebSocket):
+    async def connect(self,s:Space,uid:str,ws:WebSocket,audio:bool=False):
         await ws.accept()
         s.last_activity=time.time()
         async with s.lock:
             if uid not in s.participants: raise PermissionError("Join the Space before opening its socket")
-            s.sockets.setdefault(uid,set()).add(ws)
-        await ws.send_json({"type":"space_state","space":self.snapshot(s,uid)})
-        await self.broadcast(s,{"type":"participant_joined","user_id":uid},exclude=uid)
+            target=s.audio_sockets if audio else s.sockets
+            target.setdefault(uid,set()).add(ws)
+        if not audio:
+            await ws.send_json({"type":"space_state","space":self.snapshot(s,uid)})
+            await self.broadcast(s,{"type":"participant_joined","user_id":uid},exclude=uid)
 
-    async def disconnect(self,s:Space,uid:str,ws:WebSocket):
+    async def disconnect(self,s:Space,uid:str,ws:WebSocket,audio:bool=False):
         changed=False
         async with s.lock:
-            s.sockets.get(uid,set()).discard(ws)
-            if not s.sockets.get(uid):
-                s.sockets.pop(uid,None)
+            target=s.audio_sockets if audio else s.sockets
+            target.get(uid,set()).discard(ws)
+            if not target.get(uid): target.pop(uid,None)
+            if not audio and not s.sockets.get(uid):
                 if s.ptt_state.get("active_speaker")==uid:
                     s.ptt_state["active_speaker"]=s.ptt_state["queue"].pop(0) if s.ptt_state["queue"] else None
                     changed=True
@@ -144,6 +152,7 @@ class SpacesHub:
 
     async def join(self,s:Space,uid:str):
         if uid not in s.participants:
+            if len(s.participants) >= MAX_SPACE_PARTICIPANTS: raise ValueError("This Space has reached its participant capacity")
             if s.room_type=="private" and uid not in s.invited_ids and uid!=s.owner_id: raise PermissionError("Private Space is invite-only")
             now=datetime.now(timezone.utc).isoformat(); role="designated_speaker" if uid in s.designated_speakers else "audience"
             s.participants[uid]=Participant(uid,now,role)
@@ -190,9 +199,13 @@ class SpacesHub:
         unit=str(packet["unit_id"])
         try: uuid.UUID(unit)
         except Exception: raise ValueError("unit_id must be a UUID")
+        now=time.monotonic()
+        if s.seen_audio_units.get(unit,0)>now:
+            return {"type":"audio_ack","unit_id":unit,"duplicate":True,"forwarded_to":0}
         pos=packet["room_timer_position"]; seq=packet["seq"]; duration=packet["duration_ms"]
         if not isinstance(pos,int) or pos<0 or pos>2**53: raise ValueError("Invalid room_timer_position")
         if not isinstance(seq,int) or seq<0: raise ValueError("Invalid sequence number")
+        if seq <= s.last_audio_seq.get(uid,-1): raise ValueError("Audio sequence must increase monotonically for each speaker")
         if not isinstance(duration,int) or not 1<=duration<=MAX_DURATION_MS: raise ValueError("Invalid duration_ms")
         if not isinstance(packet["codec"],str) or len(packet["codec"])>32: raise ValueError("Invalid codec")
         try: blob=base64.b64decode(packet["ciphertext"],validate=True)
@@ -201,15 +214,25 @@ class SpacesHub:
         # The relay only reads the clear routing header and forwards ciphertext unchanged.
         out={"type":"audio_unit","space_id":s.id,"speaker_id":uid,"unit_id":unit,"room_timer_position":pos,"seq":seq,
              "timestamp":packet["timestamp"],"duration_ms":duration,"codec":packet["codec"],"ciphertext":packet["ciphertext"]}
+        s.last_audio_seq[uid]=seq
+        s.seen_audio_units={key:expiry for key,expiry in s.seen_audio_units.items() if expiry>now}
+        s.seen_audio_units[unit]=now+120
+        if len(s.seen_audio_units)>5000:
+            for key in list(s.seen_audio_units)[:1000]: s.seen_audio_units.pop(key,None)
         recipients=[]
-        for rid,socks in s.sockets.items():
+        for rid,socks in s.audio_sockets.items():
             if rid==uid: continue
             wanted=s.subscriptions.get(rid)
             if wanted is None or uid in wanted:
                 recipients.extend(socks)
-        for ws in recipients:
-            try: await ws.send_json(out)
-            except Exception: pass
-        return {"type":"audio_ack","unit_id":unit,"forwarded_to":len({id(x) for x in recipients})}
+        # Fan-out concurrently so a slow listener does not serialize the room's delivery path.
+        async def deliver(ws):
+            try: await asyncio.wait_for(ws.send_json(out),timeout=2.0); return True
+            except Exception: return False
+        results=[]
+        for offset in range(0,len(recipients),200):
+            batch=recipients[offset:offset+200]
+            results.extend(await asyncio.gather(*(deliver(ws) for ws in batch)))
+        return {"type":"audio_ack","unit_id":unit,"forwarded_to":sum(1 for ok in results if ok)}
 
 hub=SpacesHub()
