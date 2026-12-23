@@ -13,6 +13,7 @@ ROOM_TYPES = {"private", "open", "public", "multi_speaker"}
 MAX_UNIT_BYTES = 256 * 1024
 MAX_DURATION_MS = 120_000
 MAX_SPACE_PARTICIPANTS = 5000
+DEPARTURE_GRACE_SECONDS = 300
 
 @dataclass
 class Participant:
@@ -44,10 +45,16 @@ class Space:
     ptt_state: dict[str, Any] = field(default_factory=lambda: {"active_speaker": None, "queue": [], "grants": [], "updated_at": None})
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_activity: float = field(default_factory=time.time)
+    pending_departures: dict[str, asyncio.Task] = field(default_factory=dict)
+    reconnecting_ids: set[str] = field(default_factory=set)
+    closed: bool = False
+    recurring_id: str | None = None
+    scheduled_end_at: str | None = None
 
 class SpacesHub:
     def __init__(self):
         self.spaces: dict[str, Space] = {}
+        self.scheduled_end_tasks: dict[str, asyncio.Task] = {}
 
     def _expire(self, s: Space):
         now = time.time()
@@ -65,15 +72,88 @@ class SpacesHub:
             s.ptt_state["updated_at"]=datetime.now(timezone.utc).isoformat()
 
     def prune_idle(self, idle_seconds: int = 1800):
+        # Do not silently delete a room just because its sockets are temporarily
+        # absent. Departure lifecycle is governed by the five-minute grace task.
         now=time.time()
         for sid,s in list(self.spaces.items()):
-            if not s.sockets and not s.audio_sockets and now-s.last_activity>idle_seconds:
+            if s.closed or (not s.scheduled_end_at and not s.participants and not s.pending_departures and now-s.last_activity>idle_seconds):
                 self.spaces.pop(sid,None)
+
+    def schedule_end(self, s: Space, end_at: datetime):
+        old=self.scheduled_end_tasks.pop(s.id,None)
+        if old: old.cancel()
+        async def close_at_time():
+            try:
+                delay=max(0,(end_at.astimezone(timezone.utc)-datetime.now(timezone.utc)).total_seconds())
+                await asyncio.sleep(delay)
+                await self._finish_room(s, "scheduled_end")
+            except asyncio.CancelledError: return
+        self.scheduled_end_tasks[s.id]=asyncio.create_task(close_at_time())
+
+    async def _finish_room(self, s: Space, reason: str):
+        if s.closed: return
+        s.closed=True
+        task=self.scheduled_end_tasks.pop(s.id,None)
+        if task and task is not asyncio.current_task(): task.cancel()
+        for pending in list(s.pending_departures.values()):
+            if pending is not asyncio.current_task(): pending.cancel()
+        s.pending_departures.clear()
+        await self.broadcast(s, {"type":"space_closed", "space_id":s.id, "reason":reason})
+        for target in (s.sockets, s.audio_sockets):
+            for sockets in list(target.values()):
+                for ws in list(sockets):
+                    try: await ws.close(code=1000, reason="Space ended")
+                    except Exception: pass
+        self.spaces.pop(s.id, None)
+
+    async def _finalize_departure(self, s: Space, uid: str):
+        try:
+            await asyncio.sleep(DEPARTURE_GRACE_SECONDS)
+            async with s.lock:
+                if s.closed or s.sockets.get(uid): return
+                s.participants.pop(uid, None)
+                s.public_keys.pop(uid, None)
+                s.subscriptions.pop(uid, None)
+                s.requests.pop(uid, None)
+                s.audio_sockets.pop(uid, None)
+                s.pending_departures.pop(uid, None)
+                s.reconnecting_ids.discard(uid)
+                remaining = set(s.participants)
+                connected = {pid for pid in remaining if s.sockets.get(pid)}
+                if s.recurring_id:
+                    # A scheduled venue remains joinable through its published
+                    # window even when nobody is currently inside.
+                    should_close = False
+                elif s.room_type == "private":
+                    should_close = uid == s.owner_id
+                elif s.room_type in ("public", "multi_speaker"):
+                    # Host departure is survivable only while another authorised
+                    # speaker remains connected. The host still counts if present.
+                    should_close = not any(self.can_speak(s, pid) for pid in connected)
+                else:  # Open Spaces live while at least one participant remains.
+                    should_close = not bool(connected)
+                s.last_activity=time.time()
+            await self.broadcast(s, {"type":"participant_left", "user_id":uid, "participants_count":len(s.participants)})
+            if should_close:
+                await self._finish_room(s, "host_left" if uid == s.owner_id else "empty")
+        except asyncio.CancelledError:
+            return
+
+    def _schedule_departure(self, s: Space, uid: str):
+        old=s.pending_departures.pop(uid, None)
+        if old: old.cancel()
+        s.pending_departures[uid]=asyncio.create_task(self._finalize_departure(s,uid))
 
     def get(self, space_id: str) -> Space:
         self.prune_idle()
         s=self.spaces.get(space_id)
         if not s: raise KeyError("Space not found or no longer active")
+        if s.scheduled_end_at:
+            end=datetime.fromisoformat(s.scheduled_end_at.replace('Z','+00:00'))
+            if datetime.now(timezone.utc) >= end.astimezone(timezone.utc):
+                try: asyncio.get_running_loop().create_task(self._finish_room(s, "scheduled_end"))
+                except RuntimeError: pass
+                raise KeyError("This scheduled Space session has ended")
         s.last_activity=time.time(); self._expire(s); return s
 
     def can_speak(self,s:Space,uid:str)->bool:
@@ -83,7 +163,7 @@ class SpacesHub:
         if s.room_type=="public": return uid==s.owner_id or p.role=="temp_speaker"
         return uid==s.owner_id or uid in s.designated_speakers or p.role=="temp_speaker"
 
-    async def create(self,uid:str,room_type:str,title:str,is_public:bool,invited:list[str],speakers:list[str],host_start_at:str|None):
+    async def create(self,uid:str,room_type:str,title:str,is_public:bool,invited:list[str],speakers:list[str],host_start_at:str|None,space_id:str|None=None):
         self.prune_idle()
         if room_type not in ROOM_TYPES: raise ValueError("Unsupported room type")
         if room_type=="private": is_public=False
@@ -93,7 +173,7 @@ class SpacesHub:
         # Require a parseable absolute timestamp; preserve the supplied UTC offset.
         try: datetime.fromisoformat(anchor.replace('Z','+00:00'))
         except ValueError: raise ValueError("host_start_at must be an ISO-8601 timestamp")
-        sid=str(uuid.uuid4()); s=Space(sid,uid,room_type,title,is_public,now.isoformat(),anchor,set(invited),set(speakers))
+        sid=space_id or str(uuid.uuid4()); s=Space(sid,uid,room_type,title,is_public,now.isoformat(),anchor,set(invited),set(speakers))
         s.participants[uid]=Participant(uid,now.isoformat(),"owner")
         for x in speakers:
             if x!=uid and room_type=="multi_speaker": s.designated_speakers.add(x)
@@ -103,6 +183,8 @@ class SpacesHub:
     def snapshot(self,s:Space,uid:str):
         self._expire(s)
         return {"space_id":s.id,"owner_id":s.owner_id,"room_type":s.room_type,"title":s.title,"is_public":s.is_public,
+          "lifecycle":"host_dependent" if s.room_type=="private" else ("speaker_dependent" if s.room_type in ("public","multi_speaker") else "participant_dependent"),
+          "reconnect_grace_seconds":300,"owner_present":bool(s.sockets.get(s.owner_id)),"reconnecting_ids":list(s.reconnecting_ids),
           "created_at":s.created_at,"host_start_at":s.host_start_at,"room_timer_position_ms":self.timer_position(s),
           "role":s.participants[uid].role if uid in s.participants else None,
           "can_speak":self.can_speak(s,uid),"participants":[{"user_id":p.user_id,"role":p.role,"temp_label":p.temp_label} for p in s.participants.values()],
@@ -128,11 +210,19 @@ class SpacesHub:
         s.last_activity=time.time()
         async with s.lock:
             if uid not in s.participants: raise PermissionError("Join the Space before opening its socket")
+            if not audio:
+                pending=s.pending_departures.pop(uid,None)
+                if pending: pending.cancel()
+                was_reconnecting=uid in s.reconnecting_ids
+                s.reconnecting_ids.discard(uid)
+            else: was_reconnecting=False
             target=s.audio_sockets if audio else s.sockets
             target.setdefault(uid,set()).add(ws)
         if not audio:
             await ws.send_json({"type":"space_state","space":self.snapshot(s,uid)})
             await self.broadcast(s,{"type":"participant_joined","user_id":uid},exclude=uid)
+            if was_reconnecting:
+                await self.broadcast(s,{"type":"participant_reconnected","user_id":uid,"owner_present":uid==s.owner_id})
 
     async def disconnect(self,s:Space,uid:str,ws:WebSocket,audio:bool=False):
         changed=False
@@ -140,7 +230,9 @@ class SpacesHub:
             target=s.audio_sockets if audio else s.sockets
             target.get(uid,set()).discard(ws)
             if not target.get(uid): target.pop(uid,None)
-            if not audio and not s.sockets.get(uid):
+            if not audio and not s.sockets.get(uid) and not s.closed:
+                self._schedule_departure(s,uid)
+                s.reconnecting_ids.add(uid)
                 if s.ptt_state.get("active_speaker")==uid:
                     s.ptt_state["active_speaker"]=s.ptt_state["queue"].pop(0) if s.ptt_state["queue"] else None
                     changed=True
@@ -149,12 +241,14 @@ class SpacesHub:
             s.last_activity=time.time()
             if changed: s.ptt_state["updated_at"]=datetime.now(timezone.utc).isoformat()
         if changed: await self.broadcast(s,{"type":"ptt_state","ptt_state":s.ptt_state})
+        if not audio and not s.closed and not s.sockets.get(uid):
+            await self.broadcast(s,{"type":"participant_reconnecting","user_id":uid,"grace_seconds":DEPARTURE_GRACE_SECONDS,"owner_present":bool(s.sockets.get(s.owner_id))})
 
     async def join(self,s:Space,uid:str):
         if uid not in s.participants:
             if len(s.participants) >= MAX_SPACE_PARTICIPANTS: raise ValueError("This Space has reached its participant capacity")
             if s.room_type=="private" and uid not in s.invited_ids and uid!=s.owner_id: raise PermissionError("Private Space is invite-only")
-            now=datetime.now(timezone.utc).isoformat(); role="designated_speaker" if uid in s.designated_speakers else "audience"
+            now=datetime.now(timezone.utc).isoformat(); role="owner" if uid==s.owner_id else ("designated_speaker" if uid in s.designated_speakers else "audience")
             s.participants[uid]=Participant(uid,now,role)
             await self.broadcast(s,{"type":"participant_joined","user_id":uid,"role":role})
         return self.snapshot(s,uid)

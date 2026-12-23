@@ -87,7 +87,7 @@ async def _revoke_sessions(uid: str):
 
 class SecurityAnswer(BaseModel): question: str; answer: str=Field(min_length=2,max_length=200)
 class Register(BaseModel):
-    phone: str; country: str=Field(min_length=2,max_length=2); email: str; password: str=Field(min_length=10,max_length=128); questions: list[SecurityAnswer]=Field(min_length=3,max_length=3)
+    phone: str; country: str=Field(min_length=2,max_length=2); email: str; password: str=Field(min_length=10,max_length=128); questions: list[SecurityAnswer]=Field(min_length=3,max_length=3); identity_type: str=Field(default='personal',pattern='^(personal|public_figure|channel)$'); public_figure_application_id: str|None=None; public_figure_application_token: str|None=None
     @field_validator('questions')
     @classmethod
     def validate_questions(cls, values):
@@ -107,6 +107,13 @@ async def register(data:Register):
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email): raise HTTPException(422,'Enter a valid email address.')
     existing=await _rest('GET','auth_accounts',params={'select':'id','or':f'(phone_e164.eq.{phone},email.eq.{email})','limit':'1'})
     if existing: raise HTTPException(409,'That phone number or email is already registered.')
+    figure_application=None
+    if data.identity_type=='public_figure':
+        if not data.public_figure_application_id or not data.public_figure_application_token: raise HTTPException(422,'Complete Public Figure verification before creating this account.')
+        digest=hashlib.sha256(data.public_figure_application_token.encode()).hexdigest()
+        figure_rows=await _rest('GET','public_figure_verification_applications',params={'select':'*','id':f'eq.{data.public_figure_application_id}','application_token_hash':f'eq.{digest}','status':'eq.verified','claimed_user_id':'is.null','limit':'1'})
+        if not figure_rows: raise HTTPException(403,'Your Public Figure verification has not been approved or has expired.')
+        figure_application=figure_rows[0]
     uid=str(uuid.uuid4()); jti=str(uuid.uuid4())
     now=datetime.now(timezone.utc); expires=now+timedelta(days=30)
     answers=[{'question':x.question,'answer_hash':_hash(_norm_answer(x.answer))} for x in data.questions]
@@ -118,8 +125,11 @@ async def register(data:Register):
     except HTTPException as exc:
         if exc.status_code in (400,409): raise HTTPException(409,'That phone number or email is already registered.')
         raise
+    await _rest('PATCH','auth_accounts',params={'id':f'eq.{uid}'},body={'identity_type':data.identity_type})
+    if figure_application:
+        await _rest('PATCH','auth_accounts',params={'id':f'eq.{uid}'},body={'public_figure_application_id':figure_application['id']})
     token=jwt.encode({'sub':uid,'jti':jti,'role':'authenticated','aud':'authenticated','iat':int(now.timestamp()),'exp':int(expires.timestamp())},settings.supabase_jwt_secret,algorithm='HS256')
-    return {'access_token':token,'token_type':'bearer','user':{'id':uid,'phone_e164':phone,'email':email},'needs_profile':True}
+    return {'access_token':token,'token_type':'bearer','user':{'id':uid,'phone_e164':phone,'email':email,'identity_type':data.identity_type},'needs_profile':True}
 @router.post('/login/questions')
 async def login_questions(data: LoginStart):
     payload=data.model_dump(); identifier=str(payload.get('identifier','')).strip(); password=str(payload.get('password',''))
@@ -127,7 +137,7 @@ async def login_questions(data: LoginStart):
     params=_identifier_params(identifier)
     rows=await _rest('GET','auth_accounts',params=params)
     if not rows or not _verify(password,rows[0]['password_hash']): raise HTTPException(401,'Incorrect login details.')
-    return {'questions':[x['question'] for x in rows[0].get('security_answers',[])]}
+    return {'questions':[x['question'] for x in rows[0].get('security_answers',[])],'identity_type':rows[0].get('identity_type','personal')}
 
 @router.post('/login')
 async def login(data:Login):
@@ -142,14 +152,14 @@ async def login(data:Login):
         raise HTTPException(401,'One or more security answers are incorrect.')
     token=await _issue_session(rows[0]['id'])
     profile=await _rest('GET','users',params={'select':'*','id':f"eq.{rows[0]['id']}",'limit':'1'})
-    return {'access_token':token,'token_type':'bearer','user':{'id':rows[0]['id'],'phone_e164':rows[0]['phone_e164'],'email':rows[0]['email']},'needs_profile':not bool(profile),'profile':profile[0] if profile else None}
+    return {'access_token':token,'token_type':'bearer','user':{'id':rows[0]['id'],'phone_e164':rows[0]['phone_e164'],'email':rows[0]['email'],'identity_type':rows[0].get('identity_type','personal')},'needs_profile':not bool(profile),'profile':profile[0] if profile else None}
 
 @router.post('/recovery/questions')
 async def recovery_questions(data:RecoveryStart):
     await _rate_limit(data.identifier,'recovery_questions',10,3600)
     rows=await _rest('GET','auth_accounts',params=_identifier_params(data.identifier))
     if not rows: raise HTTPException(404,'No recovery questions are available for these account details.')
-    return {'questions':[x['question'] for x in rows[0].get('security_answers',[])]}
+    return {'questions':[x['question'] for x in rows[0].get('security_answers',[])],'identity_type':rows[0].get('identity_type','personal')}
 
 @router.post('/recover')
 async def recover_account(data:Recovery):

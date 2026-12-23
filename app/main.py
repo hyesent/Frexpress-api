@@ -1,16 +1,38 @@
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, Header, HTTPException
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager
+import asyncio
+from datetime import datetime, timezone, date, time as dt_time, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi.middleware.cors import CORSMiddleware
 from .config import settings
 from .supabase_gateway import gateway
 from .relay import relay
 from .api import router
-from .auth import router as auth_router
+from .auth import router as auth_router, _rest as auth_rest
 
-app=FastAPI(title='Frexpress² Backend API',version='1.2.0',description='Frexpress-owned authentication, RLS-backed social data, ephemeral encrypted chat relay and Spaces.')
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async def run_schedule_loop():
+        while True:
+            try:
+                await _ensure_recurring_occurrences('scheduler')
+            except Exception:
+                pass
+            await asyncio.sleep(30)
+    task=asyncio.create_task(run_schedule_loop())
+    app.state.recurring_spaces_task=task
+    try:
+        yield
+    finally:
+        task.cancel()
+        try: await task
+        except asyncio.CancelledError: pass
+
+app=FastAPI(title='Frexpress² Backend API',version='1.2.0',description='Frexpress-owned authentication, RLS-backed social data, ephemeral encrypted chat relay and Spaces.',lifespan=lifespan)
 app.add_middleware(CORSMiddleware,allow_origins=settings.origins,allow_credentials=True,allow_methods=['GET','POST','PATCH','PUT','DELETE','OPTIONS'],allow_headers=['Authorization','Content-Type'])
 app.include_router(router)
 app.include_router(auth_router)
+recurring_materialize_lock=__import__('asyncio').Lock()
 @app.get('/health')
 async def health(): return {'status':'ok','service':'frexpress-v1.2','message_content_persistence':False,'chat_read_receipt_metadata':True,'relay_mode':'in-memory','spaces_state_scope':'single-process','spaces_audio_persistence':False}
 @app.websocket('/relay/chats/{chat_id}')
@@ -81,6 +103,16 @@ class SpeakerGrant(BaseModel):
 
 class SpaceInvite(BaseModel): user_ids: list[str] = Field(min_length=1, max_length=500)
 
+class RecurringSpaceCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    room_type: str = Field(pattern=r'^(open|public|multi_speaker)$')
+    start_time: str = Field(pattern=r'^([01]\d|2[0-3]):[0-5]\d$')
+    end_time: str = Field(pattern=r'^([01]\d|2[0-3]):[0-5]\d$')
+    days: list[int] = Field(min_length=1, max_length=7)
+    timezone: str = Field(min_length=1, max_length=80)
+    group_id: str | None = None
+    designated_speakers: list[str] = Field(default_factory=list, max_length=1000)
+
 async def space_auth(token: str): return await gateway.user_id(token)
 
 def _space_error(exc: Exception):
@@ -89,6 +121,79 @@ def _space_error(exc: Exception):
     if isinstance(exc, PermissionError): raise HTTPException(403, str(exc))
     if isinstance(exc, ValueError): raise HTTPException(400, str(exc))
     raise exc
+
+async def _ensure_recurring_occurrences_locked(uid: str):
+    """Materialise today's scheduled occurrence when its configured window is active."""
+    now=datetime.now(timezone.utc)
+    try: rows=await auth_rest('GET','spaces_recurring',params={'select':'*','active':'eq.true'}) or []
+    except Exception: return  # Existing instant Spaces remain usable before the optional schedule migration is applied.
+    for row in rows:
+        try:
+            tz=ZoneInfo(row['timezone']); local=now.astimezone(tz)
+            if local.weekday() not in row['days']: continue
+            start=dt_time.fromisoformat(row['start_time']); end=dt_time.fromisoformat(row['end_time'])
+            if end <= start: continue  # overnight windows are deliberately not accepted in v1
+            if not (start <= local.time().replace(tzinfo=None) < end): continue
+            occurrence_date=local.date().isoformat()
+            existing=await auth_rest('GET','spaces_recurring_occurrences',params={'select':'*','recurring_id':f"eq.{row['id']}",'occurrence_date':f'eq.{occurrence_date}','limit':'1'}) or []
+            start_local=datetime.combine(local.date(),start,tzinfo=tz)
+            end_local=datetime.combine(local.date(),end,tzinfo=tz)
+            if existing:
+                occurrence=existing[0]
+                if occurrence['space_id'] in hub.spaces: continue
+                # Rehydrate the scheduled room identity after a single-worker restart.
+                starts_at=occurrence.get('starts_at') or start_local.astimezone(timezone.utc).isoformat()
+                snapshot=await hub.create(row['owner_id'],row['room_type'],row['title'],row['room_type']!='private',[],row.get('designated_speakers') or [],starts_at,space_id=occurrence['space_id'])
+            else:
+                snapshot=await hub.create(row['owner_id'],row['room_type'],row['title'],row['room_type']!='private',[],row.get('designated_speakers') or [],start_local.astimezone(timezone.utc).isoformat())
+                await auth_rest('POST','spaces_recurring_occurrences',body={'recurring_id':row['id'],'occurrence_date':occurrence_date,'space_id':snapshot['space_id'],'starts_at':start_local.astimezone(timezone.utc).isoformat(),'ends_at':end_local.astimezone(timezone.utc).isoformat()})
+            room=hub.get(snapshot['space_id']); room.participants.pop(row['owner_id'],None)  # creator owns the schedule but is not auto-joined
+            room.recurring_id=row['id']; room.scheduled_end_at=end_local.astimezone(timezone.utc).isoformat(); hub.schedule_end(room,end_local)
+        except (KeyError,ValueError,ZoneInfoNotFoundError):
+            continue
+
+async def _ensure_recurring_occurrences(uid: str):
+    async with recurring_materialize_lock:
+        await _ensure_recurring_occurrences_locked(uid)
+
+@app.post('/v1/spaces/recurring')
+async def create_recurring_space(data: RecurringSpaceCreate, authorization: str=Header(...)):
+    token=authorization.split(' ',1)[1] if authorization.lower().startswith('bearer ') else ''
+    if not token: raise HTTPException(401,'Bearer token required')
+    uid=await space_auth(token)
+    if len(set(data.days)) != len(data.days) or any(day<0 or day>6 for day in data.days): raise HTTPException(422,'Choose valid, non-duplicate weekdays.')
+    if dt_time.fromisoformat(data.end_time) <= dt_time.fromisoformat(data.start_time): raise HTTPException(422,'End time must be later than start time. Overnight schedules are not supported yet.')
+    try: ZoneInfo(data.timezone)
+    except ZoneInfoNotFoundError: raise HTTPException(422,'Choose a valid time zone.')
+    row={'owner_id':uid,'title':data.title.strip(),'room_type':data.room_type,'start_time':data.start_time,'end_time':data.end_time,'days':data.days,'timezone':data.timezone,'group_id':data.group_id,'designated_speakers':data.designated_speakers,'active':True}
+    try:
+        created=await auth_rest('POST','spaces_recurring',body=row)
+        return created[0] if isinstance(created,list) and created else created
+    except Exception as e: raise HTTPException(503,'Recurring Spaces storage is unavailable. Apply the Spaces recurring migration and retry.') from e
+
+@app.get('/v1/spaces/recurring')
+async def list_recurring_spaces(authorization: str=Header(...)):
+    token=authorization.split(' ',1)[1] if authorization.lower().startswith('bearer ') else ''
+    if not token: raise HTTPException(401,'Bearer token required')
+    uid=await space_auth(token)
+    try:
+        await _ensure_recurring_occurrences(uid)
+        rows=await auth_rest('GET','spaces_recurring',params={'select':'*','owner_id':f'eq.{uid}','order':'created_at.desc'}) or []
+        for row in rows:
+            active=await auth_rest('GET','spaces_recurring_occurrences',params={'select':'space_id,starts_at,ends_at','recurring_id':f"eq.{row['id']}",'ends_at':f'gt.{datetime.now(timezone.utc).isoformat()}','order':'starts_at.desc','limit':'1'}) or []
+            row['active_occurrence']=active[0] if active else None
+        return rows
+    except Exception as e: raise HTTPException(503,'Could not load recurring Spaces. Check the Spaces recurring migration.') from e
+
+@app.delete('/v1/spaces/recurring/{recurring_id}')
+async def delete_recurring_space(recurring_id:str,authorization: str=Header(...)):
+    token=authorization.split(' ',1)[1] if authorization.lower().startswith('bearer ') else ''
+    if not token: raise HTTPException(401,'Bearer token required')
+    uid=await space_auth(token)
+    rows=await auth_rest('GET','spaces_recurring',params={'select':'id','id':f'eq.{recurring_id}','owner_id':f'eq.{uid}','limit':'1'}) or []
+    if not rows: raise HTTPException(404,'Recurring Space not found.')
+    await auth_rest('PATCH','spaces_recurring',params={'id':f'eq.{recurring_id}'},body={'active':False})
+    return {'status':'disabled','id':recurring_id}
 
 @app.post('/v1/spaces')
 async def create_space(data: SpaceCreate, authorization: str=Header(...)):
@@ -103,8 +208,9 @@ async def discover_spaces(authorization: str=Header(...)):
     token=authorization.split(' ',1)[1] if authorization.lower().startswith('bearer ') else ''
     if not token: raise HTTPException(401,'Bearer token required')
     uid=await space_auth(token)
+    await _ensure_recurring_occurrences(uid)
     hub.prune_idle()
-    return [{"space_id":s.id,"owner_id":s.owner_id,"room_type":s.room_type,"title":s.title,"created_at":s.created_at,"participants_count":len(s.participants)} for s in list(hub.spaces.values()) if s.is_public and s.room_type!='private']
+    return [{"space_id":s.id,"owner_id":s.owner_id,"room_type":s.room_type,"title":s.title,"is_public":s.is_public,"is_participant":uid in s.participants,"is_invited":uid in s.invited_ids,"created_at":s.created_at,"participants_count":len(s.participants),"owner_present":bool(s.sockets.get(s.owner_id)),"recurring_id":s.recurring_id,"scheduled_end_at":s.scheduled_end_at} for s in list(hub.spaces.values()) if (s.is_public and s.room_type!='private') or uid==s.owner_id or uid in s.participants or uid in s.invited_ids]
 
 @app.post('/v1/spaces/{space_id}/join')
 async def join_space(space_id:str,authorization: str=Header(...)):
@@ -318,3 +424,4 @@ async def buizhub_peer_call(socket: WebSocket, transaction_id: str, token: str =
                     pass
             if not peers:
                 _buiz_call_peers.pop(transaction_id, None)
+

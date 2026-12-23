@@ -8,6 +8,13 @@ class Settings(BaseSettings):
     allowed_origins: str = "http://localhost:3000,http://localhost:5173"
     max_message_bytes: int = 125_000_000
     dedupe_ttl_seconds: int = 600
+    public_figure_ai_api_key: str = ""
+    public_figure_ai_model: str = "gemini-2.5-flash"
+    public_figure_search_api_key: str = ""
+    public_figure_search_engine_id: str = ""
+    public_figure_liveness_api_url: str = ""
+    public_figure_liveness_api_key: str = ""
+    verification_review_token: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
