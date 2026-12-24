@@ -24,7 +24,7 @@ class ChatAnnouncement(BaseModel): body:str=Field(min_length=1,max_length=2000)
 class ChatMemberNickname(BaseModel): nickname:str=Field(min_length=1,max_length=40)
 class ChatRename(BaseModel): name:str=Field(min_length=1,max_length=80)
 class MessageReference(BaseModel): message_id:UUID
-class StoryCreate(BaseModel): body:str=Field(min_length=1,max_length=10000); audience_type:str=Field(pattern='^(public|private)$'); audience:dict[str,Any]=Field(default_factory=dict); ttl_seconds:int=Field(ge=1800); comments_enabled:bool=True; likes_enabled:bool=True
+class StoryCreate(BaseModel): body:str=Field(min_length=1,max_length=10000); audience_type:str=Field(pattern='^(public|private)$'); audience:dict[str,Any]=Field(default_factory=dict); ttl_seconds:int=Field(ge=1800); comments_enabled:bool=True; likes_enabled:bool=True; location:str|None=Field(default=None,max_length=120)
 class PostCreate(BaseModel): body:str=Field(min_length=1,max_length=10000); visibility:str=Field(pattern='^(friends|followers|global|custom)$'); excluded_ids:list[str]=[]; location:str|None=None; hashtags:list[str]=[]; category_pills:list[str]=[]; community_id:str|None=None; origin_group_id:str|None=None
 class BodyCreate(BaseModel): body:str=Field(min_length=1,max_length=5000)
 class CommentCreate(BaseModel): body:str=Field(min_length=1,max_length=5000); parent_comment_id:UUID|None=None
@@ -419,9 +419,7 @@ async def edit_comment(comment_id:UUID,data:BodyCreate,ctx=Depends(auth)):
     t,u=ctx
     own=await rows(t,'comments',{'select':'id,created_at','id':f'eq.{comment_id}','author_id':f'eq.{u}','deleted_at':'is.null','limit':'1'})
     if not own: raise HTTPException(404,'Comment not found')
-    from datetime import datetime,timezone,timedelta
-    created=datetime.fromisoformat(own[0]['created_at'].replace('Z','+00:00'))
-    if datetime.now(timezone.utc)>created+timedelta(hours=1): raise HTTPException(403,'Comments can only be edited within one hour of creation')
+    from datetime import datetime,timezone
     return await patch(t,'comments',{'id':f'eq.{comment_id}','author_id':f'eq.{u}','deleted_at':'is.null'},{'body':data.body,'updated_at':datetime.now(timezone.utc).isoformat()})
 
 @router.delete('/comments/{comment_id}')
@@ -429,17 +427,15 @@ async def delete_comment(comment_id:UUID,ctx=Depends(auth)):
     t,u=ctx
     own=await rows(t,'comments',{'select':'id,created_at','id':f'eq.{comment_id}','author_id':f'eq.{u}','deleted_at':'is.null','limit':'1'})
     if not own: raise HTTPException(404,'Comment not found')
-    from datetime import datetime,timezone,timedelta
-    created=datetime.fromisoformat(own[0]['created_at'].replace('Z','+00:00'))
-    if datetime.now(timezone.utc)>created+timedelta(hours=1): raise HTTPException(403,'Comments can only be deleted within one hour of creation')
+    from datetime import datetime,timezone
     return await patch(t,'comments',{'id':f'eq.{comment_id}','author_id':f'eq.{u}'},{'deleted_at':datetime.now(timezone.utc).isoformat()})
 
 @router.post('/comments/{comment_id}/likes')
 async def like_comment(comment_id:str,ctx=Depends(auth)):
-    t,u=ctx; return await insert(t,'comment_likes',{'comment_id':comment_id,'user_id':u})
+    t,u=ctx; return await gateway.request('POST','rpc/set_comment_like',t,body={'p_comment_id':comment_id,'p_active':True})
 @router.delete('/comments/{comment_id}/likes')
 async def unlike_comment(comment_id:str,ctx=Depends(auth)):
-    t,u=ctx; return await delete(t,'comment_likes',{'comment_id':f'eq.{comment_id}','user_id':f'eq.{u}'})
+    t,u=ctx; return await gateway.request('POST','rpc/set_comment_like',t,body={'p_comment_id':comment_id,'p_active':False})
 @router.post('/comments/{comment_id}/quotes')
 async def quote_comment(comment_id:str,data:QuoteCreate,ctx=Depends(auth)):
     t,u=ctx; return await insert(t,'comment_quotes',{'comment_id':comment_id,'user_id':u,'added_text':data.added_text})
