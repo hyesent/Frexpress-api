@@ -97,6 +97,8 @@ class LoginStart(BaseModel): identifier: str; password: str
 class Login(BaseModel): identifier: str; password: str; answers: list[str]=Field(min_length=3,max_length=3)
 class RecoveryStart(BaseModel): identifier:str
 class Recovery(BaseModel): identifier:str; answers:list[str]=Field(min_length=3,max_length=3); new_password:str=Field(min_length=10,max_length=128)
+class RecoveryIdentity(BaseModel): username:str=Field(min_length=3,max_length=30,pattern=r'^[A-Za-z0-9_.]+$'); phone:str=Field(min_length=9,max_length=16,pattern=r'^\+[1-9]\d{7,14}$'); email:str=Field(min_length=5,max_length=254,pattern=r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+class RecoveryComplete(RecoveryIdentity): question:str=Field(min_length=3,max_length=64); answer:str=Field(min_length=2,max_length=200); new_password:str=Field(min_length=10,max_length=128)
 class PasswordChange(BaseModel): current_password:str=Field(min_length=1,max_length=128); new_password:str=Field(min_length=10,max_length=128)
 class SecurityQuestionChange(BaseModel): current_password:str=Field(min_length=1,max_length=128); questions:list[SecurityAnswer]=Field(min_length=3,max_length=3)
 @router.get('/questions')
@@ -153,6 +155,50 @@ async def login(data:Login):
     token=await _issue_session(rows[0]['id'])
     profile=await _rest('GET','users',params={'select':'*','id':f"eq.{rows[0]['id']}",'limit':'1'})
     return {'access_token':token,'token_type':'bearer','user':{'id':rows[0]['id'],'phone_e164':rows[0]['phone_e164'],'email':rows[0]['email'],'identity_type':rows[0].get('identity_type','personal')},'needs_profile':not bool(profile),'profile':profile[0] if profile else None}
+
+@router.post('/recovery/identity')
+async def recovery_identity(data:RecoveryIdentity):
+    # Bind all three identifiers before revealing which original security questions exist.
+    await _rate_limit(data.username,'recovery_identity_username',5,3600)
+    await _rate_limit(data.phone,'recovery_identity_phone',5,3600)
+    await _rate_limit(data.email,'recovery_identity_email',5,3600)
+    users=await _rest('GET','users',params={'select':'id,username','username':f"eq.{data.username.strip()}",'limit':'1'})
+    if not users:
+        raise HTTPException(401,'Account recovery details could not be verified.')
+    account_rows=await _rest('GET','auth_accounts',params={'select':'id,email,phone_e164,security_answers','id':f"eq.{users[0]['id']}",'limit':'1'})
+    if not account_rows:
+        raise HTTPException(401,'Account recovery details could not be verified.')
+    account=account_rows[0]
+    if not hmac.compare_digest(str(account.get('email','')).casefold(),data.email.strip().casefold()) or not hmac.compare_digest(str(account.get('phone_e164','')),data.phone.strip()):
+        raise HTTPException(401,'Account recovery details could not be verified.')
+    stored=account.get('security_answers') or []
+    if not stored or any(x.get('question') not in QUESTIONS for x in stored):
+        raise HTTPException(409,'This account has no supported recovery questions configured.')
+    return {'questions':[{'id':x['question'],'label':QUESTIONS[x['question']]} for x in stored]}
+
+@router.post('/recovery/complete')
+async def recovery_complete(data:RecoveryComplete):
+    await _rate_limit(data.username,'recovery_complete_username',5,3600)
+    await _rate_limit(data.phone,'recovery_complete_phone',5,3600)
+    await _rate_limit(data.email,'recovery_complete_email',5,3600)
+    users=await _rest('GET','users',params={'select':'id,username','username':f"eq.{data.username.strip()}",'limit':'1'})
+    if not users:
+        raise HTTPException(401,'Account recovery could not be verified.')
+    account_rows=await _rest('GET','auth_accounts',params={'select':'id,email,phone_e164,security_answers','id':f"eq.{users[0]['id']}",'limit':'1'})
+    if not account_rows:
+        raise HTTPException(401,'Account recovery could not be verified.')
+    account=account_rows[0]
+    valid_identity=(hmac.compare_digest(str(account.get('email','')).casefold(),data.email.strip().casefold())
+        and hmac.compare_digest(str(account.get('phone_e164','')),data.phone.strip()))
+    stored=account.get('security_answers') or []
+    selected=next((x for x in stored if x.get('question')==data.question),None)
+    if not valid_identity or not selected or not _verify(_norm_answer(data.answer),selected.get('answer_hash','')):
+        raise HTTPException(401,'Account recovery could not be verified.')
+    await _rest('PATCH','auth_accounts',params={'id':f"eq.{account['id']}"},body={'password_hash':_hash(data.new_password),'updated_at':datetime.now(timezone.utc).isoformat()})
+    await _revoke_sessions(account['id'])
+    token=await _issue_session(account['id'])
+    profile=await _rest('GET','users',params={'select':'*','id':f"eq.{account['id']}",'limit':'1'})
+    return {'access_token':token,'token_type':'bearer','user':{'id':account['id'],'phone_e164':account['phone_e164'],'email':account['email'],'identity_type':account.get('identity_type','personal')},'needs_profile':not bool(profile),'profile':profile[0] if profile else None}
 
 @router.post('/recovery/questions')
 async def recovery_questions(data:RecoveryStart):

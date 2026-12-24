@@ -371,10 +371,15 @@ async def spaces_audio_relay(socket:WebSocket,space_id:str,token:str=Query(...,m
 # BuizHub 1:1 WebRTC signaling only. SDP/ICE is transient; media must remain on the peers.
 from collections import defaultdict
 _buiz_call_peers: dict[str, dict[str, WebSocket]] = defaultdict(dict)
+_buiz_call_started: dict[str, float] = {}
+_buiz_call_ended_at: dict[str, float] = {}
+_buiz_call_unlimited: set[str] = set()
+_BUIS_FREE_CALL_SECONDS = 600
 
 @app.websocket('/buizhub/calls/{transaction_id}')
 async def buizhub_peer_call(socket: WebSocket, transaction_id: str, token: str = Query(..., min_length=20)):
     uid = None
+    joined = False
     try:
         uid = await gateway.user_id(token)
         members = await gateway.request('GET', 'business_transaction_members', token, params={
@@ -384,6 +389,26 @@ async def buizhub_peer_call(socket: WebSocket, transaction_id: str, token: str =
             await socket.close(code=4403, reason='Only transaction participants can join this business call')
             return
         peers = _buiz_call_peers[transaction_id]
+        loop_now = asyncio.get_running_loop().time()
+        ended_at = _buiz_call_ended_at.get(transaction_id)
+        if not peers and ended_at is not None and loop_now - ended_at > 300:
+            _buiz_call_started.pop(transaction_id, None)
+            _buiz_call_ended_at.pop(transaction_id, None)
+            _buiz_call_unlimited.discard(transaction_id)
+        # Premium Cam-Room access is an explicit server-managed entitlement.
+        entitlement_rows = await gateway.request('GET', 'access_entitlements', token, params={
+            'select': 'id', 'user_id': f'eq.{uid}', 'entitlement': 'eq.business_cam_room_plus',
+            'status': 'eq.active', 'starts_at': f'lte.{datetime.now(timezone.utc).isoformat()}',
+            'expires_at': f'gt.{datetime.now(timezone.utc).isoformat()}', 'limit': '1'
+        })
+        if entitlement_rows:
+            _buiz_call_unlimited.add(transaction_id)
+        if transaction_id not in _buiz_call_started:
+            _buiz_call_started[transaction_id] = asyncio.get_running_loop().time()
+        elapsed = asyncio.get_running_loop().time() - _buiz_call_started[transaction_id]
+        if transaction_id not in _buiz_call_unlimited and elapsed >= _BUIS_FREE_CALL_SECONDS:
+            await socket.close(code=4408, reason='Free Cam-Room limit reached (10 minutes)')
+            return
         if uid in peers:
             await socket.close(code=4409, reason='This user already has an active call connection')
             return
@@ -393,11 +418,33 @@ async def buizhub_peer_call(socket: WebSocket, transaction_id: str, token: str =
         await socket.accept()
         existing_peers = list(peers.items())
         peers[uid] = socket
+        joined = True
         for other_id, other in existing_peers:
             await other.send_json({'type': 'peer-joined', 'from': uid})
             await socket.send_json({'type': 'peer-present', 'from': other_id})
         while True:
-            packet = await socket.receive_json()
+            if transaction_id in _buiz_call_unlimited:
+                packet = await socket.receive_json()
+            else:
+                remaining = max(0.0, _BUIS_FREE_CALL_SECONDS - (asyncio.get_running_loop().time() - _buiz_call_started[transaction_id]))
+                if remaining <= 0:
+                    for active_socket in list(peers.values()):
+                        try:
+                            await active_socket.send_json({'type': 'error', 'code': 'cam_room_time_limit', 'message': 'The free Cam-Room session has reached its 10-minute limit.'})
+                            await active_socket.close(code=4408, reason='Free Cam-Room limit reached (10 minutes)')
+                        except Exception:
+                            pass
+                    break
+                try:
+                    packet = await asyncio.wait_for(socket.receive_json(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    for active_socket in list(peers.values()):
+                        try:
+                            await active_socket.send_json({'type': 'error', 'code': 'cam_room_time_limit', 'message': 'The free Cam-Room session has reached its 10-minute limit.'})
+                            await active_socket.close(code=4408, reason='Free Cam-Room limit reached (10 minutes)')
+                        except Exception:
+                            pass
+                    break
             kind = packet.get('type')
             if kind not in {'offer', 'answer', 'ice'}:
                 await socket.send_json({'type': 'error', 'message': 'Unsupported signaling packet'})

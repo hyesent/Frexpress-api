@@ -1,10 +1,13 @@
 """V1 REST API. Supabase RLS remains the authorization boundary for persistent data."""
 from typing import Any
+import secrets
 from datetime import date, datetime
 from uuid import UUID
+from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from .supabase_gateway import gateway
+from .config import settings
 
 router=APIRouter(prefix="/v1")
 async def auth(authorization: str=Header(...)):
@@ -13,7 +16,7 @@ async def auth(authorization: str=Header(...)):
     return token, await gateway.user_id(token)
 
 class ProfileCreate(BaseModel): username:str=Field(min_length=3,max_length=30,pattern=r'^[A-Za-z0-9_.]+$'); display_name:str|None=None; dob:str; age_class:str|None=None; is_private:bool=True; bio:str|None=None; web_link:str|None=None; location:str|None=None; country:str|None=None; gender:str|None=None; job:str|None=None; account_identity_type:str=Field(default='personal',pattern='^(personal|public_figure|channel)$')
-class ProfilePatch(BaseModel): display_name:str|None=None; bio:str|None=None; web_link:str|None=None; location:str|None=None; country:str|None=None; gender:str|None=None; job:str|None=None; is_private:bool|None=None; liked_posts_public:bool|None=None; bookmarks_public:bool|None=None; comments_public:bool|None=None; profile_visits_enabled:bool|None=None
+class ProfilePatch(BaseModel): display_name:str|None=None; bio:str|None=None; web_link:str|None=None; location:str|None=None; country:str|None=None; gender:str|None=None; job:str|None=None; is_private:bool|None=None; liked_posts_public:bool|None=None; bookmarks_public:bool|None=None; comments_public:bool|None=None; profile_visits_enabled:bool|None=None; avatar_url:str|None=Field(default=None,max_length=1000)
 class FollowAction(BaseModel): target_id:str
 class BlockAction(BaseModel): target_id:str; kind:str=Field(pattern='^(soft|hard)$')
 class ChatCreate(BaseModel): kind:str=Field(pattern='^(direct|group)$'); member_ids:list[str]=Field(min_length=1,max_length=100)
@@ -145,7 +148,10 @@ async def my_profile(ctx=Depends(auth)):
     t,u=ctx; return await rows(t,'users',{'select':'*','id':f'eq.{u}','limit':'1'})
 @router.patch('/profile/me')
 async def update_profile(data:ProfilePatch,ctx=Depends(auth)):
-    t,u=ctx; return await patch(t,'users',{'id':f'eq.{u}'},data.model_dump(exclude_unset=True))
+    t,u=ctx
+    if data.avatar_url not in (None,'') and not data.avatar_url.startswith(f"{settings.supabase_url.rstrip('/')}/storage/v1/object/public/profile-avatars/{u}/"):
+        raise HTTPException(422,'Character avatars must be stored in your own Frexpress avatar folder.')
+    return await patch(t,'users',{'id':f'eq.{u}'},data.model_dump(exclude_unset=True))
 @router.get('/profiles/{user_id}')
 async def public_profile(user_id:str,ctx=Depends(auth)):
     t,u=ctx; return await rows(t,'public_profiles',{'select':'*','id':f'eq.{user_id}','limit':'1'})
@@ -1301,6 +1307,62 @@ async def public_figure_verification_review(application_id:UUID,decision:str=Que
     await gateway.service_request('PATCH','public_figure_verification_applications',params={'id':f'eq.{application_id}'},body={'status':decision,'liveness_status':'provider_passed' if liveness_passed else app[0].get('liveness_status','not_started'),'face_match_status':'provider_passed' if face_match_passed else app[0].get('face_match_status','not_started'),'reviewer_note':reviewer_note[:2000]})
     return {'status':decision}
 
+class CeoVerificationApplication(BaseModel):
+    legal_name:str=Field(min_length=2,max_length=160)
+    business_name:str=Field(min_length=2,max_length=180)
+    business_website:str=Field(min_length=8,max_length=300)
+    business_registration_id:str|None=Field(default=None,max_length=120)
+    requested_designation:str=Field(default='Chief Executive Officer',min_length=5,max_length=100)
+    business_scale_evidence:str=Field(min_length=80,max_length=5000)
+    evidence_urls:list[str]=Field(min_length=1,max_length=8)
+
+@router.get('/verification/professional/{user_id}')
+async def professional_verification_status(user_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    profiles=await rows(t,'professional_profiles',{'select':'id,user_id','user_id':f'eq.{user_id}','limit':'1'})
+    if not profiles:
+        return {'verified':False,'review_count':0,'average_rating':None}
+    summary=await gateway.rpc('professional_rating_summary',t,{'p_user_id':str(user_id)})
+    row=(summary or [{}])[0] if isinstance(summary,list) else (summary or {})
+    count=int(row.get('review_count') or 0)
+    average=float(row['average_rating']) if row.get('average_rating') is not None else None
+    return {'verified':bool(count>=10 and average is not None and average>=4.0),'review_count':count,'average_rating':average}
+
+@router.get('/verification/ceo/mine')
+async def ceo_verification_mine(ctx=Depends(auth)):
+    t,u=ctx
+    return await rows(t,'ceo_verification_applications',{'select':'*','applicant_user_id':f'eq.{u}','order':'created_at.desc','limit':'10'})
+
+@router.post('/verification/ceo/applications')
+async def ceo_verification_apply(data:CeoVerificationApplication,ctx=Depends(auth)):
+    t,u=ctx
+    current=await rows(t,'ceo_verification_applications',{'select':'id,status','applicant_user_id':f'eq.{u}','status':'in.(pending,verified)','limit':'1'})
+    if current:
+        raise HTTPException(409,'You already have an active CEO verification application.')
+    if urlsplit(data.business_website).scheme!='https' or not urlsplit(data.business_website).hostname:
+        raise HTTPException(422,'Use the official business website with HTTPS and a valid host.')
+    if any(urlsplit(x).scheme!='https' or not urlsplit(x).hostname for x in data.evidence_urls):
+        raise HTTPException(422,'Evidence links must use HTTPS.')
+    return await insert(t,'ceo_verification_applications',{'applicant_user_id':u,**data.model_dump()})
+
+@router.post('/verification/ceo/{application_id}/review')
+async def ceo_verification_review(application_id:UUID,decision:str=Query(...,pattern='^(verified|rejected)$'),reviewer_note:str='',review_key:str=Header(...,alias='X-Verification-Review-Key')):
+    if not settings.verification_review_token or not secrets.compare_digest(review_key,settings.verification_review_token):
+        raise HTTPException(403,'CEO verification review is not authorised.')
+    applications=await gateway.service_request('GET','ceo_verification_applications',params={'select':'*','id':f'eq.{application_id}','limit':'1'})
+    if not applications:
+        raise HTTPException(404,'Application not found.')
+    application=applications[0]
+    if application.get('status')!='pending': raise HTTPException(409,'Only pending CEO applications can be reviewed.')
+    if decision=='verified' and len(reviewer_note.strip())<20: raise HTTPException(422,'A detailed review note is required for CEO approval.')
+    now=datetime.now().astimezone().isoformat()
+    await gateway.service_request('PATCH','ceo_verification_applications',params={'id':f'eq.{application_id}'},body={'status':decision,'reviewer_note':reviewer_note[:2000],'reviewed_at':now,'updated_at':now})
+    if decision=='verified':
+        await gateway.service_request('PATCH','users',params={'id':f"eq.{application['applicant_user_id']}"},body={'ceo_designation':application['requested_designation'],'ceo_business_name':application['business_name'],'ceo_verified_at':now})
+    else:
+        await gateway.service_request('PATCH','users',params={'id':f"eq.{application['applicant_user_id']}"},body={'ceo_designation':None,'ceo_business_name':None,'ceo_verified_at':None})
+    return {'status':decision,'designation':application['requested_designation'] if decision=='verified' else None,'business_name':application['business_name'] if decision=='verified' else None}
+
 class ProfessionalEnquiryCreate(BaseModel):
     professional_profile_id: UUID
     service_id: UUID | None = None
@@ -1644,7 +1706,7 @@ class BusinessAdCreate(BaseModel):
     duration_days:int=Field(default=1,ge=1,le=90)
 class AccessEntitlementGrant(BaseModel):
     user_id:UUID
-    entitlement:str=Field(pattern='^(business_space|professional_identity)$')
+    entitlement:str=Field(pattern='^(business_space|professional_identity|business_cam_room_plus)$')
     expires_at:datetime
     external_reference:str|None=None
 
