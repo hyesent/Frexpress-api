@@ -16,7 +16,7 @@ async def auth(authorization: str=Header(...)):
     return token, await gateway.user_id(token)
 
 class ProfileCreate(BaseModel): username:str=Field(min_length=3,max_length=30,pattern=r'^[A-Za-z0-9_.]+$'); display_name:str|None=None; dob:str; age_class:str|None=None; is_private:bool=True; bio:str|None=None; web_link:str|None=None; location:str|None=None; country:str|None=None; gender:str|None=None; job:str|None=None; account_identity_type:str=Field(default='personal',pattern='^(personal|public_figure|channel)$')
-class ProfilePatch(BaseModel): display_name:str|None=None; bio:str|None=None; web_link:str|None=None; location:str|None=None; country:str|None=None; gender:str|None=None; job:str|None=None; is_private:bool|None=None; liked_posts_public:bool|None=None; bookmarks_public:bool|None=None; comments_public:bool|None=None; profile_visits_enabled:bool|None=None; avatar_url:str|None=Field(default=None,max_length=1000)
+class ProfilePatch(BaseModel): display_name:str|None=None; bio:str|None=None; web_link:str|None=None; location:str|None=None; country:str|None=None; gender:str|None=None; job:str|None=None; is_private:bool|None=None; liked_posts_public:bool|None=None; bookmarks_public:bool|None=None; comments_public:bool|None=None; profile_visits_enabled:bool|None=None; avatar_url:str|None=Field(default=None,max_length=1000); avatar_features:dict[str,Any]|None=None; avatar_background_id:int|None=Field(default=None,ge=1,le=8)
 class FollowAction(BaseModel): target_id:str
 class BlockAction(BaseModel): target_id:str; kind:str=Field(pattern='^(soft|hard)$')
 class ChatCreate(BaseModel): kind:str=Field(pattern='^(direct|group)$'); member_ids:list[str]=Field(min_length=1,max_length=100)
@@ -151,6 +151,14 @@ async def update_profile(data:ProfilePatch,ctx=Depends(auth)):
     t,u=ctx
     if data.avatar_url not in (None,'') and not data.avatar_url.startswith(f"{settings.supabase_url.rstrip('/')}/storage/v1/object/public/profile-avatars/{u}/"):
         raise HTTPException(422,'Character avatars must be stored in your own Frexpress avatar folder.')
+    if data.avatar_features is not None:
+        expected={'version','faceWidth','faceHeight','jawWidth','eyeSpacing','eyeSize','eyeTilt','browHeight','noseLength','noseWidth','mouthWidth','lipFullness','skinTone','hairStyle','hairColor','eyeColor'}
+        if set(data.avatar_features) != expected or data.avatar_features.get('version') != 1 or len(str(data.avatar_features)) > 4096:
+            raise HTTPException(422,'Character avatar measurements are incomplete or invalid.')
+        for key in expected - {'version'}:
+            value=data.avatar_features.get(key)
+            if not isinstance(value,(int,float)) or isinstance(value,bool):
+                raise HTTPException(422,f'Invalid character measurement: {key}.')
     return await patch(t,'users',{'id':f'eq.{u}'},data.model_dump(exclude_unset=True))
 @router.get('/profiles/{user_id}')
 async def public_profile(user_id:str,ctx=Depends(auth)):
