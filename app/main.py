@@ -8,6 +8,7 @@ from .config import settings
 from .supabase_gateway import gateway
 from .relay import relay
 from .api import router
+from .b2_storage import delete as delete_b2_object
 from .auth import router as auth_router, _rest as auth_rest
 
 @asynccontextmanager
@@ -19,22 +20,51 @@ async def lifespan(app: FastAPI):
             except Exception:
                 pass
             await asyncio.sleep(30)
+    async def run_media_cleanup():
+        while True:
+            try:
+                now=datetime.now(timezone.utc).isoformat()
+                await gateway.service_request('DELETE','chat_delivery_queue',params={'expires_at':f'lt.{now}'})
+                await gateway.service_request('DELETE','chat_message_delivery_receipts',params={'delivered_at':f'lt.{(datetime.now(timezone.utc)-timedelta(days=30)).isoformat()}'})
+                await gateway.service_request('DELETE','chat_key_exchange_requests',params={'created_at':f'lt.{(datetime.now(timezone.utc)-timedelta(days=30)).isoformat()}'})
+                expired=await gateway.service_request('GET','chat_media_transfers',params={'select':'id','status':'in.(ready,expired)','expires_at':f'lt.{now}','limit':'200'})
+                for item in expired or []:
+                    chunks=await gateway.service_request('GET','chat_media_chunks',params={'select':'object_key','transfer_id':f"eq.{item['id']}"})
+                    for chunk in chunks or []: delete_b2_object(chunk['object_key'])
+                    await gateway.service_request('PATCH','chat_media_transfers',params={'id':f"eq.{item['id']}"},body={'status':'expired'})
+                stale=await gateway.service_request('GET','chat_media_transfers',params={'select':'id','status':'eq.uploading','created_at':f'lt.{(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()}','limit':'200'})
+                for item in stale or []:
+                    chunks=await gateway.service_request('GET','chat_media_chunks',params={'select':'object_key','transfer_id':f"eq.{item['id']}"})
+                    for chunk in chunks or []: delete_b2_object(chunk['object_key'])
+                    await gateway.service_request('DELETE','chat_media_transfers',params={'id':f"eq.{item['id']}"})
+                orphaned=await gateway.service_request('GET','chat_media_transfers',params={'select':'id','status':'eq.ready','linked_to_message':'eq.false','created_at':f'lt.{(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()}','limit':'200'})
+                for item in orphaned or []:
+                    chunks=await gateway.service_request('GET','chat_media_chunks',params={'select':'object_key','transfer_id':f"eq.{item['id']}"})
+                    for chunk in chunks or []: delete_b2_object(chunk['object_key'])
+                    await gateway.service_request('PATCH','chat_media_transfers',params={'id':f"eq.{item['id']}"},body={'status':'deleted'})
+            except Exception:
+                pass
+            await asyncio.sleep(900)
     task=asyncio.create_task(run_schedule_loop())
+    media_task=asyncio.create_task(run_media_cleanup())
     app.state.recurring_spaces_task=task
+    app.state.chat_media_cleanup_task=media_task
     try:
         yield
     finally:
-        task.cancel()
+        task.cancel(); media_task.cancel()
         try: await task
         except asyncio.CancelledError: pass
+        try: await media_task
+        except asyncio.CancelledError: pass
 
-app=FastAPI(title='Frexpress² Backend API',version='1.2.0',description='Frexpress-owned authentication, RLS-backed social data, ephemeral encrypted chat relay and Spaces.',lifespan=lifespan)
+app=FastAPI(title='Frexpress² Backend API',version='1.3.0',description='Frexpress-owned authentication, shared-key encrypted chat, durable ciphertext delivery, Cloudflare R2 media and Spaces.',lifespan=lifespan)
 app.add_middleware(CORSMiddleware,allow_origins=settings.origins,allow_credentials=True,allow_methods=['GET','POST','PATCH','PUT','DELETE','OPTIONS'],allow_headers=['Authorization','Content-Type'])
 app.include_router(router)
 app.include_router(auth_router)
 recurring_materialize_lock=__import__('asyncio').Lock()
 @app.get('/health')
-async def health(): return {'status':'ok','service':'frexpress-v1.2','message_content_persistence':False,'chat_read_receipt_metadata':True,'relay_mode':'in-memory','spaces_state_scope':'single-process','spaces_audio_persistence':False}
+async def health(): return {'status':'ok','service':'frexpress-v1.3','message_content_persistence':'ciphertext-only delivery buffer; no plaintext chat history','chat_read_receipt_metadata':True,'relay_mode':'live plus durable ciphertext queue','spaces_state_scope':'single-process','spaces_audio_persistence':False}
 @app.websocket('/relay/chats/{chat_id}')
 async def chat_relay(socket:WebSocket,chat_id:str,token:str=Query(...,min_length=20)):
     try:
@@ -44,6 +74,13 @@ async def chat_relay(socket:WebSocket,chat_id:str,token:str=Query(...,min_length
         await relay.connect(chat_id,socket,uid)
         anonymous_enabled=await gateway.chat_anonymous_enabled(token,chat_id)
         await socket.send_json({'type':'ready','chat_id':chat_id,'anonymous_enabled':anonymous_enabled})
+        # Durable queue stores ciphertext only; chat history is never synchronized here.
+        pending=await gateway.service_rpc('get_pending_chat_messages',{'p_chat_id':chat_id,'p_user_id':uid})
+        for queued in (pending or []):
+            await socket.send_json(queued)
+        receipts=await gateway.service_rpc('get_chat_delivery_receipts',{'p_chat_id':chat_id,'p_sender_id':uid})
+        for receipt in (receipts or []):
+            await socket.send_json(receipt)
         while True:
             raw=await socket.receive_text()
             # Re-read group policy so admin changes take effect for already-connected members.
@@ -64,8 +101,17 @@ async def chat_relay(socket:WebSocket,chat_id:str,token:str=Query(...,min_length
                     if origin==uid: relay.remember_origin(chat_id,packet['message_id'],uid)
                 except Exception:
                     pass  # Recent messages still have the process-local author reference.
-            accepted=await relay.publish(chat_id,socket,raw,uid,anonymous_enabled,blocked_ids,allow_edit=bool(chat_meta and chat_meta.get('kind')!='business'))
-            # Persist only opaque author/message identifiers, never message bodies, attachments or ciphertext.
+            async def persist_encrypted_message(packet):
+                await gateway.service_rpc('enqueue_chat_message',{'p_chat_id':chat_id,'p_message_id':packet['message_id'],'p_sender_id':uid,'p_ciphertexts':packet['ciphertexts'],'p_epoch':packet['epoch'],'p_payload_kind':packet['payload_kind'],'p_key_scheme':packet['key_scheme'],'p_anonymous':packet['anonymous'],'p_sender_public_key':packet.get('sender_public_key'),'p_media_transfer_ids':packet.get('media_transfer_ids',[]),'p_blocked_user_ids':list(blocked_ids)})
+            if packet.get('type')=='delivered' and packet.get('message_id'):
+                try:
+                    receipt=await gateway.service_rpc('ack_chat_message_delivery',{'p_chat_id':chat_id,'p_message_id':packet['message_id'],'p_user_id':uid})
+                    if isinstance(receipt,dict) and receipt.get('acked'):
+                        await relay.notify_user(chat_id,str(receipt.get('sender_id') or ''),{'type':'delivered','message_id':packet['message_id'],'reader_id':receipt.get('reader_id'),'anonymous':bool(receipt.get('anonymous'))})
+                except Exception: await socket.send_json({'type':'delivery_ack_persistence_unavailable','message_id':packet.get('message_id')})
+                continue
+            accepted=await relay.publish(chat_id,socket,raw,uid,anonymous_enabled,blocked_ids,allow_edit=bool(chat_meta and chat_meta.get('kind')!='business'),persist_message=persist_encrypted_message)
+            # Persist only opaque author/message identifiers for edit/delete authority; ciphertext queue is separate.
             if accepted and packet.get('type','message')=='message' and packet.get('message_id'):
                 try:
                     await gateway.rpc('register_relay_message_ref',token,{'p_chat_id':chat_id,'p_msg_id':packet['message_id']})

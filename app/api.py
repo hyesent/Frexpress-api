@@ -4,10 +4,11 @@ import secrets
 from datetime import date, datetime
 from uuid import UUID
 from urllib.parse import urlsplit
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 from .supabase_gateway import gateway
 from .config import settings
+from .b2_storage import presign_put,head,get_bytes,delete as delete_b2_object
 
 router=APIRouter(prefix="/v1")
 async def auth(authorization: str=Header(...)):
@@ -21,6 +22,17 @@ class FollowAction(BaseModel): target_id:str
 class BlockAction(BaseModel): target_id:str; kind:str=Field(pattern='^(soft|hard)$')
 class ChatCreate(BaseModel): kind:str=Field(pattern='^(direct|group)$'); member_ids:list[str]=Field(min_length=1,max_length=100)
 class ChatAnnouncement(BaseModel): body:str=Field(min_length=1,max_length=2000)
+class MediaTransferCreate(BaseModel):
+    message_id: UUID
+    is_view_once: bool = False
+    expires_at: datetime | None = None
+    chunk_count: int = Field(ge=1,le=4096)
+    total_cipher_bytes: int = Field(gt=0,le=150*1024*1024)
+    mime_type: str = Field(default="application/octet-stream",max_length=160)
+    original_name: str = Field(default="attachment",max_length=255)
+class MediaChunkRequest(BaseModel): chunk_index: int = Field(ge=0,le=4095)
+class MediaTransferComplete(BaseModel): chunks: list[int] = Field(min_length=1,max_length=4096)
+class MediaDownloadRequest(BaseModel): pass
 class ChatMemberNickname(BaseModel): nickname:str=Field(min_length=1,max_length=40)
 class ChatRename(BaseModel): name:str=Field(min_length=1,max_length=80)
 class MessageReference(BaseModel): message_id:UUID
@@ -233,6 +245,93 @@ async def chat_members(chat_id:str,ctx=Depends(auth)):
     t,u=ctx
     if not await gateway.is_chat_member(t,chat_id,u): raise HTTPException(403,'Not a chat member')
     return await rows(t,'chat_members',{'select':'chat_id,user_id,role,joined_at','chat_id':f'eq.{chat_id}'})
+
+@router.post('/chats/{chat_id}/media/transfers')
+async def create_media_transfer(chat_id:UUID,data:MediaTransferCreate,ctx=Depends(auth)):
+    token,user_id=ctx; chat_id=str(chat_id)
+    if not await gateway.is_chat_member(token,chat_id,user_id): raise HTTPException(403,'Not a chat member')
+    if data.expires_at and data.expires_at<=datetime.now(data.expires_at.tzinfo): raise HTTPException(422,'Media expiry must be in the future')
+    transfer_id=secrets.token_hex(16)
+    from uuid import UUID as _UUID
+    transfer_id=str(_UUID(transfer_id))
+    row={'id':transfer_id,'chat_id':chat_id,'message_id':str(data.message_id),'owner_user_id':user_id,'is_view_once':data.is_view_once,'expires_at':data.expires_at.isoformat() if data.expires_at else None,'chunk_count':data.chunk_count,'total_cipher_bytes':data.total_cipher_bytes,'mime_type':data.mime_type,'original_name':data.original_name,'status':'uploading'}
+    await gateway.service_request('POST','chat_media_transfers',body=row)
+    return {'transfer_id':transfer_id,'chunk_size':4*1024*1024}
+
+@router.post('/chats/{chat_id}/media/transfers/{transfer_id}/upload-url')
+async def media_upload_url(chat_id:UUID,transfer_id:UUID,data:MediaChunkRequest,ctx=Depends(auth)):
+    token,user_id=ctx; cid=str(chat_id); tid=str(transfer_id)
+    if not await gateway.is_chat_member(token,cid,user_id): raise HTTPException(403,'Not a chat member')
+    rows_=await gateway.service_request('GET','chat_media_transfers',params={'select':'id,owner_user_id,chunk_count,total_cipher_bytes,status','id':f'eq.{tid}','chat_id':f'eq.{cid}','limit':'1'})
+    if not rows_ or rows_[0]['owner_user_id']!=user_id or rows_[0]['status']!='uploading': raise HTTPException(404,'Upload transfer not found')
+    if data.chunk_index>=int(rows_[0]['chunk_count']): raise HTTPException(422,'Invalid chunk index')
+    key=f"chat-media/{cid}/{tid}/{data.chunk_index:04d}"
+    return {'url':presign_put(key,'application/octet-stream'),'object_key':key,'expires_in':max(60,min(900,settings.b2_url_ttl_seconds))}
+
+@router.post('/chats/{chat_id}/media/transfers/{transfer_id}/complete')
+async def complete_media_transfer(chat_id:UUID,transfer_id:UUID,data:MediaTransferComplete,ctx=Depends(auth)):
+    token,user_id=ctx; cid=str(chat_id); tid=str(transfer_id)
+    if not await gateway.is_chat_member(token,cid,user_id): raise HTTPException(403,'Not a chat member')
+    rows_=await gateway.service_request('GET','chat_media_transfers',params={'select':'id,owner_user_id,chunk_count,total_cipher_bytes,status','id':f'eq.{tid}','chat_id':f'eq.{cid}','limit':'1'})
+    if not rows_ or rows_[0]['owner_user_id']!=user_id or rows_[0]['status']!='uploading': raise HTTPException(404,'Upload transfer not found')
+    count=int(rows_[0]['chunk_count']); indices=data.chunks
+    if len(indices)!=count or sorted(indices)!=list(range(count)): raise HTTPException(422,'Every encrypted chunk must be uploaded exactly once')
+    chunk_rows=[]
+    for index in indices:
+        key=f"chat-media/{cid}/{tid}/{index:04d}"; meta=head(key)
+        chunk_rows.append({'transfer_id':tid,'chunk_index':index,'object_key':key,'cipher_bytes':int(meta.get('ContentLength',0))})
+    if sum(int(x['cipher_bytes']) for x in chunk_rows)!=int(rows_[0]['total_cipher_bytes']): raise HTTPException(422,'Encrypted chunk byte total does not match the declared transfer size')
+    await gateway.service_request('POST','chat_media_chunks',body=chunk_rows)
+    await gateway.service_request('PATCH','chat_media_transfers',params={'id':f'eq.{tid}','owner_user_id':f'eq.{user_id}','status':'eq.uploading'},body={'status':'ready','completed_at':datetime.now().astimezone().isoformat()})
+    return {'status':'ready','transfer_id':tid,'chunks':count}
+
+@router.post('/chats/{chat_id}/media/transfers/{transfer_id}/download')
+async def prepare_media_download(chat_id:UUID,transfer_id:UUID,ctx=Depends(auth)):
+    token,user_id=ctx; cid=str(chat_id); tid=str(transfer_id); lease=str(UUID(secrets.token_hex(16)))
+    if not await gateway.is_chat_member(token,cid,user_id): raise HTTPException(403,'Not a chat member')
+    try: state=await gateway.service_rpc('reserve_chat_media_download',{'p_transfer_id':tid,'p_user_id':user_id,'p_lease':lease})
+    except HTTPException as exc: raise HTTPException(409,exc.detail)
+    chunk_rows=await gateway.service_request('GET','chat_media_chunks',params={'select':'chunk_index,object_key,cipher_bytes','transfer_id':f'eq.{tid}','order':'chunk_index.asc'})
+    if len(chunk_rows)!=int(state['chunk_count']): raise HTTPException(409,'Media manifest is incomplete')
+    return {'lease':lease,'is_view_once':bool(state['is_view_once']),'chunks':[{'index':x['chunk_index'],'bytes':x['cipher_bytes']} for x in chunk_rows]}
+
+@router.get('/chats/{chat_id}/media/transfers/{transfer_id}/chunks/{chunk_index}')
+async def fetch_media_chunk(chat_id:UUID,transfer_id:UUID,chunk_index:int,lease:str=Query(...),ctx=Depends(auth)):
+    token,user_id=ctx; cid=str(chat_id); tid=str(transfer_id)
+    if not await gateway.is_chat_member(token,cid,user_id): raise HTTPException(403,'Not a chat member')
+    try: UUID(lease)
+    except Exception: raise HTTPException(422,'Invalid download lease')
+    transfers=await gateway.service_request('GET','chat_media_transfers',params={'select':'id,download_lease,download_lease_until,status,expires_at','id':f'eq.{tid}','chat_id':f'eq.{cid}','limit':'1'})
+    if not transfers or transfers[0]['status']!='ready' or transfers[0].get('download_lease')!=lease: raise HTTPException(409,'Download authorization is no longer active')
+    until=transfers[0].get('download_lease_until')
+    if not until or datetime.fromisoformat(until.replace('Z','+00:00'))<=datetime.now().astimezone(): raise HTTPException(409,'Download authorization expired')
+    if transfers[0].get('expires_at') and datetime.fromisoformat(transfers[0]['expires_at'].replace('Z','+00:00'))<=datetime.now().astimezone(): raise HTTPException(410,'Media has expired')
+    chunks=await gateway.service_request('GET','chat_media_chunks',params={'select':'object_key,cipher_bytes','transfer_id':f'eq.{tid}','chunk_index':f'eq.{chunk_index}','limit':'1'})
+    if not chunks: raise HTTPException(404,'Media chunk not found')
+    raw=get_bytes(chunks[0]['object_key'])
+    return Response(content=raw,media_type='application/octet-stream',headers={'Cache-Control':'no-store','Content-Length':str(len(raw))})
+
+@router.post('/chats/{chat_id}/media/transfers/{transfer_id}/download-complete')
+async def finish_media_download(chat_id:UUID,transfer_id:UUID,data:dict,ctx=Depends(auth)):
+    token,user_id=ctx
+    if not await gateway.is_chat_member(token,str(chat_id),user_id): raise HTTPException(403,'Not a chat member')
+    lease=str(data.get('lease') or '')
+    try: UUID(lease)
+    except Exception: raise HTTPException(422,'Invalid download lease')
+    result=await gateway.service_rpc('finish_chat_media_download',{'p_transfer_id':str(transfer_id),'p_user_id':user_id,'p_lease':lease})
+    if isinstance(result,dict) and result.get('consumed'):
+        chunks=await gateway.service_request('GET','chat_media_chunks',params={'select':'object_key','transfer_id':f'eq.{transfer_id}'})
+        for chunk in chunks: delete_b2_object(chunk['object_key'])
+    return result
+
+@router.post('/chats/{chat_id}/media/transfers/{transfer_id}/download-abort')
+async def abort_media_download(chat_id:UUID,transfer_id:UUID,data:dict,ctx=Depends(auth)):
+    token,user_id=ctx
+    if not await gateway.is_chat_member(token,str(chat_id),user_id): raise HTTPException(403,'Not a chat member')
+    lease=str(data.get('lease') or '')
+    try: UUID(lease)
+    except Exception: raise HTTPException(422,'Invalid download lease')
+    return await gateway.service_rpc('abort_chat_media_download',{'p_transfer_id':str(transfer_id),'p_user_id':user_id,'p_lease':lease})
 
 @router.post('/chats/{chat_id}/messages/register')
 async def register_group_message(chat_id:UUID,data:MessageReference,ctx=Depends(auth)):
@@ -988,6 +1087,7 @@ import hashlib, secrets, re, json
 from urllib.parse import urlparse
 import httpx
 from .config import settings
+from .b2_storage import presign_put,head,get_bytes,delete as delete_b2_object
 
 class ProfessionalProfileCreate(BaseModel):
     display_name: str | None = Field(default=None,max_length=120)
@@ -1825,3 +1925,4 @@ async def fan_club_members(club_id:UUID,ctx=Depends(auth)):
     club=await rows(t,'fan_clubs',{'select':'public_figure_id','id':f'eq.{club_id}','limit':'1'})
     if not club or club[0]['public_figure_id']!=u: raise HTTPException(403,'Only the Fan Club owner can view its member list.')
     return await rows(t,'fan_club_members',{'select':'fan_club_id,user_id,joined_at','fan_club_id':f'eq.{club_id}','order':'joined_at.desc','limit':'500'})
+

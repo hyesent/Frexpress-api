@@ -24,6 +24,16 @@ class InMemoryRelay:
             self.rooms[chat_id].add(socket)
             if user_id: self.socket_users[socket]=user_id
 
+    async def notify_user(self, chat_id: str, user_id: str, event: dict):
+        async with self.lock:
+            recipients=[ws for ws in self.rooms.get(chat_id,set()) if self.socket_users.get(ws)==user_id]
+        failed=[]
+        for recipient in recipients:
+            try: await recipient.send_json(event)
+            except Exception: failed.append(recipient)
+        for recipient in failed: await self.disconnect(chat_id,recipient)
+        return len(recipients)-len(failed)
+
     async def disconnect(self, chat_id: str, socket: WebSocket) -> None:
         async with self.lock:
             self.rooms[chat_id].discard(socket)
@@ -31,7 +41,7 @@ class InMemoryRelay:
             if not self.rooms[chat_id]:
                 self.rooms.pop(chat_id, None)
 
-    async def publish(self, chat_id: str, sender_socket: WebSocket, raw: str, sender_id: str | None = None, allow_anonymous: bool = False, blocked_user_ids: set[str] | None = None, allow_edit: bool = True) -> bool:
+    async def publish(self, chat_id: str, sender_socket: WebSocket, raw: str, sender_id: str | None = None, allow_anonymous: bool = False, blocked_user_ids: set[str] | None = None, allow_edit: bool = True, persist_message=None) -> bool:
         if len(raw.encode("utf-8")) > settings.max_message_bytes:
             await sender_socket.send_json({"type": "error", "code": "message_too_large"})
             return False
@@ -80,7 +90,7 @@ class InMemoryRelay:
                 if not isinstance(ciphertexts, dict) or not ciphertexts or not all(isinstance(k, str) and isinstance(v, str) for k, v in ciphertexts.items()) or not isinstance(epoch, int):
                     await sender_socket.send_json({"type": "error", "code": "invalid_edit_envelope"})
                     return False
-                outbound = {"type": "edit", "message_id": message_id, "ciphertexts": ciphertexts, "epoch": epoch, "sender_id": sender_id}
+                outbound = {"type": "edit", "message_id": message_id, "ciphertexts": ciphertexts, "epoch": epoch, "key_scheme": packet.get("key_scheme", "shared-v1"), "sender_id": sender_id}
             else:
                 outbound = {"type": "deleted", "message_id": message_id, "sender_id": sender_id}
             async with self.lock:
@@ -108,6 +118,8 @@ class InMemoryRelay:
             event = {"type": packet_type, "message_id": message_id, "reader_id": sender_id}
             if packet_type == "read" and isinstance(packet.get("view_count"), int) and 1 <= packet["view_count"] <= 3:
                 event["view_count"] = packet["view_count"]
+            if packet_type == "delivered" and packet.get("anonymous") is True:
+                return True  # clear durable queue without exposing the reader identity to the anonymous sender
             for recipient in recipients:
                 try:
                     await recipient.send_json(event)
@@ -152,6 +164,14 @@ class InMemoryRelay:
         if not isinstance(msg_id, str) or not valid_cipher or not isinstance(epoch, int):
             await sender_socket.send_json({"type": "error", "code": "invalid_envelope"})
             return False
+        media_transfer_ids=packet.get("media_transfer_ids",[])
+        if not isinstance(media_transfer_ids,list) or len(media_transfer_ids)>32:
+            await sender_socket.send_json({"type":"error","code":"invalid_media_manifest"});return False
+        try:
+            import uuid
+            for transfer_id in media_transfer_ids: uuid.UUID(str(transfer_id))
+        except (ValueError,TypeError,AttributeError):
+            await sender_socket.send_json({"type":"error","code":"invalid_media_manifest"});return False
         try:
             import uuid
             uuid.UUID(msg_id)
@@ -165,10 +185,10 @@ class InMemoryRelay:
         if dedupe_key in self.seen:
             await sender_socket.send_json({"type": "ack", "message_id": msg_id, "duplicate": True})
             return False
-        self.seen[dedupe_key] = now + settings.dedupe_ttl_seconds
-        if sender_id:
-            self.remember_origin(chat_id,msg_id,sender_id)
-        outbound = {"type": "message", "message_id": msg_id, "ciphertext": ciphertext, "ciphertexts": ciphertexts, "epoch": epoch, "payload_kind": packet.get("payload_kind","text"), "anonymous": anonymous}
+        key_scheme = packet.get("key_scheme", "legacy-anonymous" if anonymous else ("legacy-v1" if epoch > 1000 else "shared-v1"))
+        if key_scheme not in {"shared-v1", "legacy-v1", "legacy-anonymous"}:
+            await sender_socket.send_json({"type":"error","code":"invalid_key_scheme"});return False
+        outbound = {"type": "message", "message_id": msg_id, "ciphertext": ciphertext, "ciphertexts": ciphertexts, "epoch": epoch, "key_scheme":key_scheme, "payload_kind": packet.get("payload_kind","text"), "anonymous": anonymous}
         if anonymous and isinstance(ciphertexts, dict):
             sender_public_key = packet.get("sender_public_key")
             if not isinstance(sender_public_key, str) or len(sender_public_key) > 256:
@@ -177,6 +197,15 @@ class InMemoryRelay:
             outbound["sender_public_key"] = sender_public_key
         if not anonymous:
             outbound["sender_id"] = sender_id
+        if persist_message is not None:
+            try:
+                await persist_message({"message_id":msg_id,"ciphertexts":ciphertexts if isinstance(ciphertexts,dict) else {"legacy":ciphertext},"epoch":epoch,"payload_kind":packet.get("payload_kind","text"),"key_scheme":key_scheme,"anonymous":anonymous,"sender_public_key":outbound.get("sender_public_key"),"media_transfer_ids":media_transfer_ids})
+            except Exception:
+                await sender_socket.send_json({"type":"error","code":"durable_queue_unavailable"})
+                return False
+        self.seen[dedupe_key] = now + settings.dedupe_ttl_seconds
+        if sender_id:
+            self.remember_origin(chat_id,msg_id,sender_id)
         async with self.lock:
             recipients = [ws for ws in self.rooms.get(chat_id, set()) if self.socket_users.get(ws) not in (blocked_user_ids or set())]
         failed = []

@@ -32,6 +32,13 @@ class SupabaseGateway:
             r=await c.post(f"{self.base}/rest/v1/rpc/{fn}",json=body,headers=self.headers(jwt))
         if r.status_code>=400: raise HTTPException(status_code=400,detail=r.text)
         return r.json() if r.content else None
+    async def service_rpc(self, fn: str, body: dict):
+        headers={"apikey":settings.supabase_service_role_key,"Authorization":f"Bearer {settings.supabase_service_role_key}","Content-Type":"application/json"}
+        async with httpx.AsyncClient(timeout=20) as c:
+            r=await c.post(f"{self.base}/rest/v1/rpc/{fn}",json=body,headers=headers)
+        if r.status_code>=400: raise HTTPException(503,"Secure media authorization could not be completed")
+        return r.json() if r.content else None
+
     async def user_id(self,jwt_token:str)->str:
         try:
             claims=jwt.decode(jwt_token, settings.supabase_jwt_secret, algorithms=["HS256"], audience="authenticated", options={"require":["sub","exp","iat"]})
