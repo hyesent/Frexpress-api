@@ -17,7 +17,7 @@ async def auth(authorization: str=Header(...)):
     return token, await gateway.user_id(token)
 
 class ProfileCreate(BaseModel): username:str=Field(min_length=3,max_length=30,pattern=r'^[A-Za-z0-9_.]+$'); display_name:str|None=None; dob:str; age_class:str|None=None; is_private:bool=True; bio:str|None=None; web_link:str|None=None; location:str|None=None; country:str|None=None; gender:str|None=None; job:str|None=None; account_identity_type:str=Field(default='personal',pattern='^(personal|public_figure|channel)$')
-class ProfilePatch(BaseModel): display_name:str|None=None; bio:str|None=None; web_link:str|None=None; location:str|None=None; country:str|None=None; gender:str|None=None; job:str|None=None; is_private:bool|None=None; liked_posts_public:bool|None=None; bookmarks_public:bool|None=None; comments_public:bool|None=None; profile_visits_enabled:bool|None=None; avatar_url:str|None=Field(default=None,max_length=1000); avatar_features:dict[str,Any]|None=None; avatar_background_id:int|None=Field(default=None,ge=1,le=8)
+class ProfilePatch(BaseModel): display_name:str|None=None; bio:str|None=None; web_link:str|None=None; location:str|None=None; country:str|None=None; gender:str|None=None; job:str|None=None; is_private:bool|None=None; liked_posts_public:bool|None=None; bookmarks_public:bool|None=None; comments_public:bool|None=None; profile_visits_enabled:bool|None=None; avatar_url:str|None=Field(default=None,max_length=1000); avatar_features:dict[str,Any]|None=None; avatar_background_id:int|None=Field(default=None,ge=1,le=8); avatar_mode:str|None=Field(default=None,pattern='^(wordmark|character|photo)$')
 class FollowAction(BaseModel): target_id:str
 class BlockAction(BaseModel): target_id:str; kind:str=Field(pattern='^(soft|hard)$')
 class ChatCreate(BaseModel): kind:str=Field(pattern='^(direct|group)$'); member_ids:list[str]=Field(min_length=1,max_length=100)
@@ -44,7 +44,6 @@ class CommentSettings(BaseModel): comments_enabled:bool=True; allowlist_enabled:
 class StorySettings(BaseModel): comments_enabled:bool=True; likes_enabled:bool=True
 class AnonymousMode(BaseModel): enabled:bool
 class FeedbackCreate(BaseModel): kind:str=Field(pattern='^(interested|not_interested)$')
-class QuoteCreate(BaseModel): added_text:str=Field(default='',max_length=5000)
 
 class CommunityNickname(BaseModel):
     nickname:str|None=Field(default=None,max_length=40)
@@ -133,6 +132,11 @@ async def create_fan_account(data:FanAccountCreate,ctx=Depends(auth)):
     if not badge: raise HTTPException(409,'Fan accounts can only link to a verified celebrity profile')
     return await insert(t,'fan_accounts',{'owner_user_id':u,'celebrity_user_id':str(data.celebrity_user_id),'handle':data.handle})
 
+@router.get('/me/fan-accounts/requests')
+async def fan_account_requests(ctx=Depends(auth)):
+    t,u=ctx
+    return await rows(t,'fan_accounts',{'select':'id,owner_user_id,celebrity_user_id,handle,approved_at,created_at','celebrity_user_id':f'eq.{u}','approved_at':'is.null','order':'created_at.desc'})
+
 @router.post('/fan-accounts/{fan_account_id}/approve')
 async def approve_fan_account(fan_account_id:UUID,ctx=Depends(auth)):
     t,u=ctx
@@ -161,14 +165,20 @@ async def my_profile(ctx=Depends(auth)):
 @router.patch('/profile/me')
 async def update_profile(data:ProfilePatch,ctx=Depends(auth)):
     t,u=ctx
-    if data.avatar_url not in (None,'') and not data.avatar_url.startswith(f"{settings.supabase_url.rstrip('/')}/storage/v1/object/public/profile-avatars/{u}/"):
-        raise HTTPException(422,'Character avatars must be stored in your own Frexpress avatar folder.')
+    if data.avatar_url not in (None,''):
+        allowed_prefixes=(
+            f"{settings.supabase_url.rstrip('/')}/storage/v1/object/public/avatars/{u}.webp",
+            f"{settings.supabase_url.rstrip('/')}/storage/v1/object/public/profile-avatars/{u}/",
+        )
+        if not any(data.avatar_url.startswith(prefix) for prefix in allowed_prefixes):
+            raise HTTPException(422,'Profile pictures must be stored in your own Frexpress avatar object.')
     if data.avatar_features is not None:
-        expected={'version','faceWidth','faceHeight','jawWidth','eyeSpacing','eyeSize','eyeTilt','browHeight','noseLength','noseWidth','mouthWidth','lipFullness','skinTone','hairStyle','hairColor','eyeColor'}
-        if set(data.avatar_features) != expected or data.avatar_features.get('version') != 1 or len(str(data.avatar_features)) > 4096:
+        required={'version','faceWidth','faceHeight','jawWidth','eyeSpacing','eyeSize','eyeTilt','browHeight','noseLength','noseWidth','mouthWidth','lipFullness','skinTone','hairStyle','hairColor','eyeColor'}
+        optional={'eyeToNose','noseToMouth','foreheadWidth','cheekboneWidth','chinWidth','leftEyeWidth','rightEyeWidth','leftEyeHeight','rightEyeHeight','noseBridgeWidth','nostrilWidth','upperLipHeight','lowerLipHeight','cupidBow','mouthAngle','faceAsymmetry','leftEyeAngle','rightEyeAngle','leftBrowHeight','rightBrowHeight','leftBrowAngle','rightBrowAngle','noseTipWidth','philtrumLength','noseProjection'}
+        if not required.issubset(data.avatar_features) or set(data.avatar_features)-required-optional or data.avatar_features.get('version') != 1 or len(str(data.avatar_features)) > 4096:
             raise HTTPException(422,'Character avatar measurements are incomplete or invalid.')
-        for key in expected - {'version'}:
-            value=data.avatar_features.get(key)
+        for key,value in data.avatar_features.items():
+            if key=='version': continue
             if not isinstance(value,(int,float)) or isinstance(value,bool):
                 raise HTTPException(422,f'Invalid character measurement: {key}.')
     return await patch(t,'users',{'id':f'eq.{u}'},data.model_dump(exclude_unset=True))
@@ -535,9 +545,6 @@ async def like_comment(comment_id:str,ctx=Depends(auth)):
 @router.delete('/comments/{comment_id}/likes')
 async def unlike_comment(comment_id:str,ctx=Depends(auth)):
     t,u=ctx; return await gateway.request('POST','rpc/set_comment_like',t,body={'p_comment_id':comment_id,'p_active':False})
-@router.post('/comments/{comment_id}/quotes')
-async def quote_comment(comment_id:str,data:QuoteCreate,ctx=Depends(auth)):
-    t,u=ctx; return await insert(t,'comment_quotes',{'comment_id':comment_id,'user_id':u,'added_text':data.added_text})
 
 @router.put('/posts/{post_id}/comment-settings')
 async def set_comment_settings(post_id:str,data:CommentSettings,ctx=Depends(auth)):
@@ -625,12 +632,90 @@ async def create_channel_post(channel_id:UUID,data:PostCreate,ctx=Depends(auth))
     payload=data.model_dump(exclude={'community_id','origin_group_id'})
     return await insert(t,'posts',{'author_id':channel[0]['creator_user_id'],'author_kind':'channel','channel_id':str(channel_id),**payload})
 
+@router.get('/channels/{channel_id}/admins')
+async def channel_admin_list(channel_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    owner=await rows(t,'channels',{'select':'creator_user_id','id':f'eq.{channel_id}','limit':'1'})
+    if not owner or owner[0]['creator_user_id']!=u: raise HTTPException(403,'Only the channel owner can view the administrator directory')
+    return await rows(t,'channel_admins',{'select':'channel_id,user_id,role,created_at','channel_id':f'eq.{channel_id}','order':'created_at.asc'})
+
+@router.get('/channels/{channel_id}/permissions')
+async def channel_permissions(channel_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    channel=await rows(t,'channels',{'select':'id,creator_user_id','id':f'eq.{channel_id}','limit':'1'})
+    if not channel: raise HTTPException(404,'Channel not found')
+    owner=channel[0]['creator_user_id']==u
+    admins=await rows(t,'channel_admins',{'select':'user_id','channel_id':f'eq.{channel_id}','user_id':f'eq.{u}','limit':'1'})
+    staff=await rows(t,'channel_subaccount_staff',{'select':'role,permissions','channel_id':f'eq.{channel_id}','user_id':f'eq.{u}','limit':'1'})
+    staff_permissions=(staff[0].get('permissions') or {}) if staff else {}
+    can_publish=bool(owner or admins or (staff and (staff[0].get('role') in {'branch_admin','social_media_manager'} or staff_permissions.get('can_publish'))))
+    return {'is_owner':owner,'is_admin':bool(admins),'can_publish':can_publish,'can_manage_admins':owner}
+
 @router.delete('/channels/{channel_id}/admins/{user_id}')
 async def remove_channel_admin(channel_id:UUID,user_id:UUID,ctx=Depends(auth)):
     t,u=ctx
     owner=await rows(t,'channels',{'select':'creator_user_id','id':f'eq.{channel_id}','limit':'1'})
     if not owner or owner[0]['creator_user_id']!=u: raise HTTPException(403,'Only the channel owner can remove admins')
     return await delete(t,'channel_admins',{'channel_id':f'eq.{channel_id}','user_id':f'eq.{user_id}'})
+
+
+@router.get('/channels/{channel_id}/executives')
+async def channel_executive_directory(channel_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    channel=await rows(t,'channels',{'select':'id,creator_user_id,parent_channel_id','id':f'eq.{channel_id}','limit':'1'})
+    if not channel or channel[0].get('creator_user_id')!=u: raise HTTPException(403,'Only the main account owner can view executive settings.')
+    assignments=await rows(t,'channel_executive_assignments',{'select':'channel_id,user_id,role,title,assigned_by,created_at','channel_id':f'eq.{channel_id}','order':'created_at.asc'})
+    ids=list(dict.fromkeys(x['user_id'] for x in assignments if x.get('user_id')))
+    profiles=await gateway.service_request('GET','users',params={'select':'id,username,display_name','id':f"in.({','.join(ids)})"}) if ids else []
+    by_id={x['id']:x for x in profiles}
+    return [{**item,'profile':by_id.get(item['user_id'])} for item in assignments]
+
+@router.post('/channels/{channel_id}/executives')
+async def appoint_channel_executive(channel_id:UUID,data:ChannelExecutiveCreate,ctx=Depends(auth)):
+    t,u=ctx
+    channel=await rows(t,'channels',{'select':'id,creator_user_id,parent_channel_id,business_name','id':f'eq.{channel_id}','limit':'1'})
+    if not channel or channel[0].get('creator_user_id')!=u: raise HTTPException(403,'Only the main account owner can appoint executives.')
+    if data.role=='ceo' and channel[0].get('parent_channel_id'):
+        raise HTTPException(400,'The CEO can only be assigned on the main Channel account.')
+    username=data.username.strip().lstrip('@')
+    people=await gateway.service_request('GET','users',params={'select':'id,username,display_name','username':f'ilike.{username}','deleted_at':'is.null','limit':'2'})
+    if len(people)!=1: raise HTTPException(404,'That Frexpress username could not be found.')
+    person=people[0]; target_id=str(person['id'])
+    if data.role=='ceo':
+        current=await rows(t,'channel_executive_assignments',{'select':'user_id','channel_id':f'eq.{channel_id}','role':'eq.ceo','limit':'1'})
+        if current and current[0]['user_id']!=target_id:
+            raise HTTPException(409,'A CEO is already assigned. Remove the current CEO before appointing another.')
+        existing_user=await gateway.service_request('GET','users',params={'select':'id,ceo_channel_id','id':f'eq.{target_id}','limit':'1'})
+        assigned_channel=(existing_user or [{}])[0].get('ceo_channel_id')
+        if assigned_channel and str(assigned_channel)!=str(channel_id):
+            raise HTTPException(409,'This user is already assigned as CEO of another main account.')
+    await delete(t,'channel_executive_assignments',{'channel_id':f'eq.{channel_id}','user_id':f'eq.{target_id}'})
+    await delete(t,'channel_admins',{'channel_id':f'eq.{channel_id}','user_id':f'eq.{target_id}'})
+    await delete(t,'channel_subaccount_staff',{'channel_id':f'eq.{channel_id}','user_id':f'eq.{target_id}'})
+    title=(data.title or '').strip() or {'ceo':'Chief Executive Officer','admin':'Administrator','manager':'Manager'}[data.role]
+    assignment=await insert(t,'channel_executive_assignments',{'channel_id':str(channel_id),'user_id':target_id,'role':data.role,'title':title,'assigned_by':u})
+    if data.role in {'ceo','admin'}:
+        await insert(t,'channel_admins',{'channel_id':str(channel_id),'user_id':target_id,'role':'admin'})
+    else:
+        await insert(t,'channel_subaccount_staff',{'channel_id':str(channel_id),'user_id':target_id,'role':'social_media_manager','permissions':{'can_publish':True,'can_manage_customer_service':True},'appointed_by':u})
+    if data.role=='ceo':
+        now=datetime.now().astimezone().isoformat()
+        await gateway.service_request('PATCH','users',params={'id':f'eq.{target_id}'},body={'ceo_designation':title,'ceo_business_name':channel[0]['business_name'],'ceo_verified_at':now,'ceo_channel_id':str(channel_id)})
+    return {'status':'appointed','role':data.role,'title':title,'user_id':target_id,'username':person.get('username'),'assignment':assignment}
+
+@router.delete('/channels/{channel_id}/executives/{user_id}')
+async def revoke_channel_executive(channel_id:UUID,user_id:UUID,ctx=Depends(auth)):
+    t,u=ctx
+    channel=await rows(t,'channels',{'select':'creator_user_id','id':f'eq.{channel_id}','limit':'1'})
+    if not channel or channel[0].get('creator_user_id')!=u: raise HTTPException(403,'Only the main account owner can remove executives.')
+    assignment=await rows(t,'channel_executive_assignments',{'select':'role','channel_id':f'eq.{channel_id}','user_id':f'eq.{user_id}','limit':'1'})
+    if not assignment: raise HTTPException(404,'Executive assignment not found.')
+    await delete(t,'channel_executive_assignments',{'channel_id':f'eq.{channel_id}','user_id':f'eq.{user_id}'})
+    await delete(t,'channel_admins',{'channel_id':f'eq.{channel_id}','user_id':f'eq.{user_id}'})
+    await delete(t,'channel_subaccount_staff',{'channel_id':f'eq.{channel_id}','user_id':f'eq.{user_id}'})
+    if assignment[0].get('role')=='ceo':
+        await gateway.service_request('PATCH','users',params={'id':f'eq.{user_id}','ceo_channel_id':f'eq.{channel_id}'},body={'ceo_designation':None,'ceo_business_name':None,'ceo_verified_at':None,'ceo_channel_id':None})
+    return {'status':'removed','user_id':str(user_id),'role':assignment[0].get('role')}
 
 @router.post('/channels/{channel_id}/admins')
 async def add_channel_admin(channel_id:str,data:FollowAction,ctx=Depends(auth)):
@@ -1411,15 +1496,6 @@ async def public_figure_verification_review(application_id:UUID,decision:str=Que
     await gateway.service_request('PATCH','public_figure_verification_applications',params={'id':f'eq.{application_id}'},body={'status':decision,'liveness_status':'provider_passed' if liveness_passed else app[0].get('liveness_status','not_started'),'face_match_status':'provider_passed' if face_match_passed else app[0].get('face_match_status','not_started'),'reviewer_note':reviewer_note[:2000]})
     return {'status':decision}
 
-class CeoVerificationApplication(BaseModel):
-    legal_name:str=Field(min_length=2,max_length=160)
-    business_name:str=Field(min_length=2,max_length=180)
-    business_website:str=Field(min_length=8,max_length=300)
-    business_registration_id:str|None=Field(default=None,max_length=120)
-    requested_designation:str=Field(default='Chief Executive Officer',min_length=5,max_length=100)
-    business_scale_evidence:str=Field(min_length=80,max_length=5000)
-    evidence_urls:list[str]=Field(min_length=1,max_length=8)
-
 @router.get('/verification/professional/{user_id}')
 async def professional_verification_status(user_id:UUID,ctx=Depends(auth)):
     t,u=ctx
@@ -1431,41 +1507,6 @@ async def professional_verification_status(user_id:UUID,ctx=Depends(auth)):
     count=int(row.get('review_count') or 0)
     average=float(row['average_rating']) if row.get('average_rating') is not None else None
     return {'verified':bool(count>=10 and average is not None and average>=4.0),'review_count':count,'average_rating':average}
-
-@router.get('/verification/ceo/mine')
-async def ceo_verification_mine(ctx=Depends(auth)):
-    t,u=ctx
-    return await rows(t,'ceo_verification_applications',{'select':'*','applicant_user_id':f'eq.{u}','order':'created_at.desc','limit':'10'})
-
-@router.post('/verification/ceo/applications')
-async def ceo_verification_apply(data:CeoVerificationApplication,ctx=Depends(auth)):
-    t,u=ctx
-    current=await rows(t,'ceo_verification_applications',{'select':'id,status','applicant_user_id':f'eq.{u}','status':'in.(pending,verified)','limit':'1'})
-    if current:
-        raise HTTPException(409,'You already have an active CEO verification application.')
-    if urlsplit(data.business_website).scheme!='https' or not urlsplit(data.business_website).hostname:
-        raise HTTPException(422,'Use the official business website with HTTPS and a valid host.')
-    if any(urlsplit(x).scheme!='https' or not urlsplit(x).hostname for x in data.evidence_urls):
-        raise HTTPException(422,'Evidence links must use HTTPS.')
-    return await insert(t,'ceo_verification_applications',{'applicant_user_id':u,**data.model_dump()})
-
-@router.post('/verification/ceo/{application_id}/review')
-async def ceo_verification_review(application_id:UUID,decision:str=Query(...,pattern='^(verified|rejected)$'),reviewer_note:str='',review_key:str=Header(...,alias='X-Verification-Review-Key')):
-    if not settings.verification_review_token or not secrets.compare_digest(review_key,settings.verification_review_token):
-        raise HTTPException(403,'CEO verification review is not authorised.')
-    applications=await gateway.service_request('GET','ceo_verification_applications',params={'select':'*','id':f'eq.{application_id}','limit':'1'})
-    if not applications:
-        raise HTTPException(404,'Application not found.')
-    application=applications[0]
-    if application.get('status')!='pending': raise HTTPException(409,'Only pending CEO applications can be reviewed.')
-    if decision=='verified' and len(reviewer_note.strip())<20: raise HTTPException(422,'A detailed review note is required for CEO approval.')
-    now=datetime.now().astimezone().isoformat()
-    await gateway.service_request('PATCH','ceo_verification_applications',params={'id':f'eq.{application_id}'},body={'status':decision,'reviewer_note':reviewer_note[:2000],'reviewed_at':now,'updated_at':now})
-    if decision=='verified':
-        await gateway.service_request('PATCH','users',params={'id':f"eq.{application['applicant_user_id']}"},body={'ceo_designation':application['requested_designation'],'ceo_business_name':application['business_name'],'ceo_verified_at':now})
-    else:
-        await gateway.service_request('PATCH','users',params={'id':f"eq.{application['applicant_user_id']}"},body={'ceo_designation':None,'ceo_business_name':None,'ceo_verified_at':None})
-    return {'status':decision,'designation':application['requested_designation'] if decision=='verified' else None,'business_name':application['business_name'] if decision=='verified' else None}
 
 class ProfessionalEnquiryCreate(BaseModel):
     professional_profile_id: UUID
@@ -1510,6 +1551,13 @@ class ChannelStaffCreate(BaseModel):
     user_id: UUID
     role: str = Field(pattern='^(branch_admin|social_media_manager|customer_service_manager|analyst)$')
     permissions: dict[str,bool] = Field(default_factory=dict)
+class ChannelExecutiveCreate(BaseModel):
+    username: str = Field(min_length=3,max_length=32,pattern=r'^[A-Za-z0-9_.]+$')
+    role: str = Field(pattern='^(ceo|admin|manager)$')
+    title: str | None = Field(default=None,max_length=100)
+class ChannelStaffUsernameCreate(BaseModel):
+    username: str = Field(min_length=3,max_length=32,pattern=r'^[A-Za-z0-9_.]+$')
+    role: str = Field(pattern='^(customer_service_manager|analyst)$')
 
 @router.post('/channels/{channel_id}/subaccounts')
 async def create_channel_subaccount(channel_id:UUID,data:ChannelSubaccountCreate,ctx=Depends(auth)):
@@ -1546,7 +1594,8 @@ async def channel_customer_service_inbox(channel_id:UUID,ctx=Depends(auth)):
     t,u=ctx
     channel=await rows(t,'channels',{'select':'creator_user_id','id':f'eq.{channel_id}','limit':'1'})
     staff=await rows(t,'channel_subaccount_staff',{'select':'user_id,role,permissions','channel_id':f'eq.{channel_id}','user_id':f'eq.{u}','limit':'1'})
-    if not channel or (channel[0]['creator_user_id']!=u and not staff): raise HTTPException(403,'Channel staff access required.')
+    admins=await rows(t,'channel_admins',{'select':'user_id','channel_id':f'eq.{channel_id}','user_id':f'eq.{u}','limit':'1'})
+    if not channel or (channel[0]['creator_user_id']!=u and not staff and not admins): raise HTTPException(403,'Channel staff access required.')
     return await rows(t,'channel_cs_requests',{'select':'*','channel_id':f'eq.{channel_id}','order':'created_at.desc','limit':'100'})
 
 # Safe, metadata-only URL previews for chat and feed links. No page scripts are executed.
@@ -1775,7 +1824,25 @@ async def channel_staff_list(channel_id:UUID,ctx=Depends(auth)):
     t,u=ctx
     owner=await rows(t,'channels',{'select':'creator_user_id','id':f'eq.{channel_id}','limit':'1'})
     if not owner or owner[0]['creator_user_id']!=u: raise HTTPException(403,'Only the main Channel owner can manage staff.')
-    return await rows(t,'channel_subaccount_staff',{'select':'*','channel_id':f'eq.{channel_id}','order':'created_at.desc'})
+    staff=await rows(t,'channel_subaccount_staff',{'select':'*','channel_id':f'eq.{channel_id}','order':'created_at.desc'})
+    ids=list(dict.fromkeys(x['user_id'] for x in staff if x.get('user_id')))
+    profiles=await gateway.service_request('GET','users',params={'select':'id,username,display_name','id':f"in.({','.join(ids)})"}) if ids else []
+    by_id={x['id']:x for x in profiles}
+    return [{**item,'profile':by_id.get(item['user_id'])} for item in staff]
+
+@router.post('/channels/{channel_id}/staff/by-username')
+async def appoint_channel_staff_by_username(channel_id:UUID,data:ChannelStaffUsernameCreate,ctx=Depends(auth)):
+    t,u=ctx
+    owner=await rows(t,'channels',{'select':'creator_user_id','id':f'eq.{channel_id}','limit':'1'})
+    if not owner or owner[0]['creator_user_id']!=u: raise HTTPException(403,'Only the main Channel owner can appoint staff.')
+    username=data.username.strip().lstrip('@')
+    people=await gateway.service_request('GET','users',params={'select':'id,username','username':f'ilike.{username}','deleted_at':'is.null','limit':'2'})
+    if len(people)!=1: raise HTTPException(404,'That Frexpress username could not be found.')
+    target_id=str(people[0]['id'])
+    await delete(t,'channel_subaccount_staff',{'channel_id':f'eq.{channel_id}','user_id':f'eq.{target_id}'})
+    permissions={'can_manage_customer_service':data.role=='customer_service_manager'}
+    result=await insert(t,'channel_subaccount_staff',{'channel_id':str(channel_id),'user_id':target_id,'role':data.role,'permissions':permissions,'appointed_by':u})
+    return {'status':'appointed','user_id':target_id,'username':people[0].get('username'),'role':data.role,'assignment':result}
 
 class ChannelCSResponse(BaseModel):
     response_message:str|None=Field(default=None,max_length=2000)
@@ -1785,7 +1852,8 @@ async def respond_channel_cs(channel_id:UUID,request_id:UUID,state:str=Query(...
     t,u=ctx
     channel=await rows(t,'channels',{'select':'creator_user_id','id':f'eq.{channel_id}','limit':'1'})
     staff=await rows(t,'channel_subaccount_staff',{'select':'role,permissions','channel_id':f'eq.{channel_id}','user_id':f'eq.{u}','limit':'1'})
-    if not channel or (channel[0]['creator_user_id']!=u and not (staff and (staff[0].get('role')=='customer_service_manager' or staff[0].get('permissions',{}).get('can_manage_customer_service')))):
+    admins=await rows(t,'channel_admins',{'select':'user_id','channel_id':f'eq.{channel_id}','user_id':f'eq.{u}','limit':'1'})
+    if not channel or (channel[0]['creator_user_id']!=u and not admins and not (staff and (staff[0].get('role')=='customer_service_manager' or staff[0].get('permissions',{}).get('can_manage_customer_service')))):
         raise HTTPException(403,'Customer-service permission required.')
     requests=await rows(t,'channel_cs_requests',{'select':'*','id':f'eq.{request_id}','channel_id':f'eq.{channel_id}','limit':'1'})
     if not requests: raise HTTPException(404,'Customer-service request not found.')
