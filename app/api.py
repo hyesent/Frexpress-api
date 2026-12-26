@@ -88,6 +88,11 @@ class FanAccountCreate(BaseModel):
     celebrity_user_id:UUID
     handle:str=Field(min_length=3,max_length=30,pattern=r'^[A-Za-z0-9_.]+$')
 
+class ChannelExecutiveCreate(BaseModel):
+    username: str = Field(min_length=3,max_length=32,pattern=r'^[A-Za-z0-9_.]+$')
+    role: str = Field(pattern='^(ceo|admin|manager)$')
+    title: str | None = Field(default=None,max_length=100)
+
 async def rows(token, table, params=None): return await gateway.request('GET',table,token,params=params or {'select':'*'})
 async def insert(token,table,body): return await gateway.request('POST',table,token,body=body)
 async def patch(token,table,params,body): return await gateway.request('PATCH',table,token,params=params,body=body)
