@@ -1,12 +1,53 @@
 """Private Backblaze B2 access through its S3-compatible API. Stores ciphertext chunks only."""
 from functools import lru_cache
+import logging
+from urllib.parse import urlsplit
 from fastapi import HTTPException
 from .config import settings
+
+logger = logging.getLogger(__name__)
+
+
+def _safe_diagnostic_context():
+    """Return non-secret configuration facts useful for diagnosing B2 signing."""
+    endpoint_host = None
+    try:
+        endpoint_host = urlsplit(settings.b2_endpoint_url or "").hostname
+    except Exception:
+        endpoint_host = "unparseable"
+    return {
+        "endpoint_host": endpoint_host or "missing",
+        "region": settings.b2_region or "missing",
+        "bucket_configured": bool(settings.b2_bucket),
+        "key_id_configured": bool(settings.b2_application_key_id),
+        "application_key_configured": bool(settings.b2_application_key),
+    }
+
+
+def _log_b2_exception(stage: str, exc: Exception):
+    # Do not log exception text or traceback locals: SDK errors can contain
+    # request URLs or other configuration details. The type + stack frames
+    # identify the failing operation without exposing credentials.
+    import traceback
+    frames = "".join(traceback.format_tb(exc.__traceback__)) if exc.__traceback__ else ""
+    logger.error(
+        "Backblaze B2 diagnostic: stage=%s exception_type=%s context=%s\n%s",
+        stage,
+        type(exc).__name__,
+        _safe_diagnostic_context(),
+        frames,
+    )
+
 
 @lru_cache(maxsize=1)
 def client():
     required=(settings.b2_application_key_id,settings.b2_application_key,settings.b2_bucket,settings.b2_endpoint_url)
     if not all(required):
+        missing = [name for name, value in zip(
+            ("B2_APPLICATION_KEY_ID", "B2_APPLICATION_KEY", "B2_BUCKET", "B2_ENDPOINT_URL"),
+            required,
+        ) if not value]
+        logger.error("Backblaze B2 diagnostic: stage=configuration missing=%s context=%s", missing, _safe_diagnostic_context())
         raise HTTPException(503,"Backblaze B2 is not configured on the backend")
     try:
         import boto3
@@ -20,6 +61,7 @@ def client():
             config=Config(signature_version="s3v4", s3={"addressing_style":"virtual"}),
         )
     except Exception as exc:
+        _log_b2_exception("client_initialization", exc)
         raise HTTPException(503,"Backblaze B2 client could not be initialized") from exc
 
 def _ttl():
@@ -29,6 +71,7 @@ def presign_put(key:str,content_type:str):
     try:
         return client().generate_presigned_url("put_object",Params={"Bucket":settings.b2_bucket,"Key":key,"ContentType":content_type},ExpiresIn=_ttl())
     except Exception as exc:
+        _log_b2_exception("presigned_put_url_generation", exc)
         raise HTTPException(503,"Could not authorize a Backblaze B2 upload") from exc
 
 def head(key:str):
