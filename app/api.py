@@ -281,7 +281,7 @@ async def media_upload_url(chat_id:UUID,transfer_id:UUID,data:MediaChunkRequest,
     if not rows_ or rows_[0]['owner_user_id']!=user_id or rows_[0]['status']!='uploading': raise HTTPException(404,'Upload transfer not found')
     if data.chunk_index>=int(rows_[0]['chunk_count']): raise HTTPException(422,'Invalid chunk index')
     key=f"chat-media/{cid}/{tid}/{data.chunk_index:04d}"
-    return {'url':presign_put(key,'application/octet-stream'),'object_key':key,'expires_in':max(60,min(900,settings.b2_url_ttl_seconds))}
+    return {'url':presign_put(key),'object_key':key,'expires_in':max(60,min(900,settings.b2_url_ttl_seconds))}
 
 @router.post('/chats/{chat_id}/media/transfers/{transfer_id}/complete')
 async def complete_media_transfer(chat_id:UUID,transfer_id:UUID,data:MediaTransferComplete,ctx=Depends(auth)):

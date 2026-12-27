@@ -58,7 +58,10 @@ def client():
             aws_access_key_id=settings.b2_application_key_id,
             aws_secret_access_key=settings.b2_application_key,
             region_name=settings.b2_region,
-            config=Config(signature_version="s3v4", s3={"addressing_style":"virtual"}),
+            # Use path-style URLs for browser-facing presigned PUTs. This keeps the
+            # signed host equal to the regional B2 endpoint and puts the bucket
+            # in the canonical URI, avoiding virtual-host bucket routing issues.
+            config=Config(signature_version="s3v4", s3={"addressing_style":"path"}),
         )
     except Exception as exc:
         _log_b2_exception("client_initialization", exc)
@@ -67,9 +70,15 @@ def client():
 def _ttl():
     return max(60,min(900,settings.b2_url_ttl_seconds))
 
-def presign_put(key:str,content_type:str):
+def presign_put(key:str):
+    """Presign a binary PUT without binding Content-Type into SigV4.
+
+    Browser uploads use Uint8Array ciphertext. Leaving Content-Type unsigned
+    avoids requiring the browser to reproduce the exact header value used
+    when the URL was generated.
+    """
     try:
-        return client().generate_presigned_url("put_object",Params={"Bucket":settings.b2_bucket,"Key":key,"ContentType":content_type},ExpiresIn=_ttl())
+        return client().generate_presigned_url("put_object",Params={"Bucket":settings.b2_bucket,"Key":key},ExpiresIn=_ttl())
     except Exception as exc:
         _log_b2_exception("presigned_put_url_generation", exc)
         raise HTTPException(503,"Could not authorize a Backblaze B2 upload") from exc
