@@ -28,6 +28,5 @@ class Settings(BaseSettings):
     b2_bucket: str = ""
     b2_endpoint_url: str = ""
     b2_region: str = "eu-central-003"
-    b2_url_ttl_seconds: int = 300
 
 settings = Settings()

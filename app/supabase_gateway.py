@@ -1,8 +1,11 @@
 """User-scoped Supabase REST gateway. All ordinary writes retain caller JWT/RLS."""
 import httpx
 import jwt
+import logging
 from fastapi import HTTPException
 from .config import settings
+
+logger = logging.getLogger(__name__)
 
 class SupabaseGateway:
     def __init__(self): self.base = settings.supabase_url.rstrip("/")
@@ -36,7 +39,30 @@ class SupabaseGateway:
         headers={"apikey":settings.supabase_service_role_key,"Authorization":f"Bearer {settings.supabase_service_role_key}","Content-Type":"application/json"}
         async with httpx.AsyncClient(timeout=20) as c:
             r=await c.post(f"{self.base}/rest/v1/rpc/{fn}",json=body,headers=headers)
-        if r.status_code>=400: raise HTTPException(503,"Secure media authorization could not be completed")
+        if r.status_code>=400:
+            # PostgREST error metadata helps distinguish a missing migration, FK mismatch,
+            # permission failure, or RPC signature mismatch. Never log request headers,
+            # service-role credentials, or message ciphertext.
+            try:
+                payload = r.json()
+                diagnostic = {key: payload.get(key) for key in ("code", "message", "details", "hint") if payload.get(key)}
+            except Exception:
+                diagnostic = {"response": (r.text or "")[:500]}
+            logger.error("Supabase service RPC failed: function=%s status=%s diagnostic=%s", fn, r.status_code, diagnostic)
+            if fn in {"reserve_chat_media_download", "finish_chat_media_download", "abort_chat_media_download"}:
+                safe_messages={
+                    "Media is unavailable",
+                    "Media has expired",
+                    "Not a chat member",
+                    "This account is not an intended media recipient",
+                    "Media download limit has been reached",
+                    "A download is already in progress",
+                    "Download authorization expired",
+                }
+                message=diagnostic.get("message")
+                if message in safe_messages:
+                    raise HTTPException(409,message)
+            raise HTTPException(503,"Secure media authorization could not be completed")
         return r.json() if r.content else None
 
     async def user_id(self,jwt_token:str)->str:

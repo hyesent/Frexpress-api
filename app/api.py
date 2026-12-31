@@ -1,14 +1,14 @@
 """V1 REST API. Supabase RLS remains the authorization boundary for persistent data."""
 from typing import Any
 import secrets
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from uuid import UUID
 from urllib.parse import urlsplit
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, UploadFile, File
 from pydantic import BaseModel, Field
 from .supabase_gateway import gateway
 from .config import settings
-from .b2_storage import presign_put,head,get_bytes,delete as delete_b2_object
+from .b2_storage import upload_fileobj,head,get_stream,delete as delete_b2_object
 
 router=APIRouter(prefix="/v1")
 async def auth(authorization: str=Header(...)):
@@ -26,13 +26,9 @@ class MediaTransferCreate(BaseModel):
     message_id: UUID
     is_view_once: bool = False
     expires_at: datetime | None = None
-    chunk_count: int = Field(ge=1,le=4096)
-    total_cipher_bytes: int = Field(gt=0,le=150*1024*1024)
+    total_cipher_bytes: int = Field(gt=16,le=100*1024*1024+16)
     mime_type: str = Field(default="application/octet-stream",max_length=160)
     original_name: str = Field(default="attachment",max_length=255)
-class MediaChunkRequest(BaseModel): chunk_index: int = Field(ge=0,le=4095)
-class MediaTransferComplete(BaseModel): chunks: list[int] = Field(min_length=1,max_length=4096)
-class MediaDownloadRequest(BaseModel): pass
 class ChatMemberNickname(BaseModel): nickname:str=Field(min_length=1,max_length=40)
 class ChatRename(BaseModel): name:str=Field(min_length=1,max_length=80)
 class MessageReference(BaseModel): message_id:UUID
@@ -263,68 +259,86 @@ async def chat_members(chat_id:str,ctx=Depends(auth)):
 
 @router.post('/chats/{chat_id}/media/transfers')
 async def create_media_transfer(chat_id:UUID,data:MediaTransferCreate,ctx=Depends(auth)):
-    token,user_id=ctx; chat_id=str(chat_id)
-    if not await gateway.is_chat_member(token,chat_id,user_id): raise HTTPException(403,'Not a chat member')
-    if data.expires_at and data.expires_at<=datetime.now(data.expires_at.tzinfo): raise HTTPException(422,'Media expiry must be in the future')
-    transfer_id=secrets.token_hex(16)
-    from uuid import UUID as _UUID
-    transfer_id=str(_UUID(transfer_id))
-    row={'id':transfer_id,'chat_id':chat_id,'message_id':str(data.message_id),'owner_user_id':user_id,'is_view_once':data.is_view_once,'expires_at':data.expires_at.isoformat() if data.expires_at else None,'chunk_count':data.chunk_count,'total_cipher_bytes':data.total_cipher_bytes,'mime_type':data.mime_type,'original_name':data.original_name,'status':'uploading'}
+    token,user_id=ctx; cid=str(chat_id)
+    if not await gateway.is_chat_member(token,cid,user_id): raise HTTPException(403,'Not a chat member')
+    now=datetime.now().astimezone()
+    hard_expiry=now.replace(microsecond=0)+timedelta(hours=24)
+    requested=data.expires_at
+    if requested is not None:
+        if requested.tzinfo is None: requested=requested.replace(tzinfo=now.tzinfo)
+        if requested<=now: raise HTTPException(422,'Media expiry must be in the future')
+        expires_at=min(requested,hard_expiry)
+    else:
+        expires_at=hard_expiry
+    transfer_id=str(UUID(secrets.token_hex(16)))
+    object_key=f"chat-media/{cid}/{transfer_id}/media.enc"
+    row={'id':transfer_id,'chat_id':cid,'message_id':str(data.message_id),'owner_user_id':user_id,'is_view_once':data.is_view_once,'expires_at':expires_at.isoformat(),'status':'uploading','total_cipher_bytes':data.total_cipher_bytes,'mime_type':data.mime_type,'original_name':data.original_name,'download_limit':1,'expiry_seconds':max(1,min(86400,int((expires_at-now).total_seconds()))),'object_key':object_key,'cipher_bytes':data.total_cipher_bytes}
     await gateway.service_request('POST','chat_media_transfers',body=row)
-    return {'transfer_id':transfer_id,'chunk_size':4*1024*1024}
+    return {'transfer_id':transfer_id,'expires_at':expires_at.isoformat(),'download_limit':1}
 
-@router.post('/chats/{chat_id}/media/transfers/{transfer_id}/upload-url')
-async def media_upload_url(chat_id:UUID,transfer_id:UUID,data:MediaChunkRequest,ctx=Depends(auth)):
+@router.post('/chats/{chat_id}/media/transfers/{transfer_id}/upload')
+async def upload_media_object(chat_id:UUID,transfer_id:UUID,file:UploadFile=File(...),ctx=Depends(auth)):
     token,user_id=ctx; cid=str(chat_id); tid=str(transfer_id)
     if not await gateway.is_chat_member(token,cid,user_id): raise HTTPException(403,'Not a chat member')
-    rows_=await gateway.service_request('GET','chat_media_transfers',params={'select':'id,owner_user_id,chunk_count,total_cipher_bytes,status','id':f'eq.{tid}','chat_id':f'eq.{cid}','limit':'1'})
-    if not rows_ or rows_[0]['owner_user_id']!=user_id or rows_[0]['status']!='uploading': raise HTTPException(404,'Upload transfer not found')
-    if data.chunk_index>=int(rows_[0]['chunk_count']): raise HTTPException(422,'Invalid chunk index')
-    key=f"chat-media/{cid}/{tid}/{data.chunk_index:04d}"
-    return {'url':presign_put(key),'object_key':key,'expires_in':max(60,min(900,settings.b2_url_ttl_seconds))}
-
-@router.post('/chats/{chat_id}/media/transfers/{transfer_id}/complete')
-async def complete_media_transfer(chat_id:UUID,transfer_id:UUID,data:MediaTransferComplete,ctx=Depends(auth)):
-    token,user_id=ctx; cid=str(chat_id); tid=str(transfer_id)
-    if not await gateway.is_chat_member(token,cid,user_id): raise HTTPException(403,'Not a chat member')
-    rows_=await gateway.service_request('GET','chat_media_transfers',params={'select':'id,owner_user_id,chunk_count,total_cipher_bytes,status','id':f'eq.{tid}','chat_id':f'eq.{cid}','limit':'1'})
-    if not rows_ or rows_[0]['owner_user_id']!=user_id or rows_[0]['status']!='uploading': raise HTTPException(404,'Upload transfer not found')
-    count=int(rows_[0]['chunk_count']); indices=data.chunks
-    if len(indices)!=count or sorted(indices)!=list(range(count)): raise HTTPException(422,'Every encrypted chunk must be uploaded exactly once')
-    chunk_rows=[]
-    for index in indices:
-        key=f"chat-media/{cid}/{tid}/{index:04d}"; meta=head(key)
-        chunk_rows.append({'transfer_id':tid,'chunk_index':index,'object_key':key,'cipher_bytes':int(meta.get('ContentLength',0))})
-    if sum(int(x['cipher_bytes']) for x in chunk_rows)!=int(rows_[0]['total_cipher_bytes']): raise HTTPException(422,'Encrypted chunk byte total does not match the declared transfer size')
-    await gateway.service_request('POST','chat_media_chunks',body=chunk_rows)
-    await gateway.service_request('PATCH','chat_media_transfers',params={'id':f'eq.{tid}','owner_user_id':f'eq.{user_id}','status':'eq.uploading'},body={'status':'ready','completed_at':datetime.now().astimezone().isoformat()})
-    return {'status':'ready','transfer_id':tid,'chunks':count}
+    rows_=await gateway.service_request('GET','chat_media_transfers',params={'select':'id,owner_user_id,total_cipher_bytes,object_key,status,expires_at,expiry_seconds','id':f'eq.{tid}','chat_id':f'eq.{cid}','limit':'1'})
+    if not rows_ or rows_[0]['owner_user_id']!=user_id or rows_[0]['status']!='uploading': raise HTTPException(404,'Media upload is no longer active')
+    expected=int(rows_[0]['total_cipher_bytes']); actual=int(file.size or 0)
+    if actual!=expected: raise HTTPException(422,'Encrypted media size does not match the transfer declaration')
+    if actual>100*1024*1024+16: raise HTTPException(413,'Each attachment must be 100 MB or smaller')
+    try:
+        from starlette.concurrency import run_in_threadpool
+        uploaded_meta=await run_in_threadpool(upload_fileobj,rows_[0]['object_key'],file.file,actual)
+        expires_at=(datetime.now().astimezone()+timedelta(seconds=max(1,min(86400,int(rows_[0].get('expiry_seconds') or 86400))))).isoformat()
+        updated=await gateway.service_request('PATCH','chat_media_transfers',params={'id':f'eq.{tid}','owner_user_id':f'eq.{user_id}','status':'eq.uploading'},body={'status':'ready','completed_at':datetime.now().astimezone().isoformat(),'expires_at':expires_at,'object_version_id':uploaded_meta.get('VersionId')})
+        if not updated: raise HTTPException(409,'Media transfer changed while the upload was finishing')
+        return {'status':'ready','transfer_id':tid,'cipher_bytes':actual,'expires_at':expires_at}
+    except Exception as exc:
+        version_id=locals().get('uploaded_meta',{}).get('VersionId') or getattr(exc,'b2_version_id',None)
+        removed=delete_b2_object(rows_[0]['object_key'],version_id)
+        await gateway.service_request('PATCH','chat_media_transfers',params={'id':f'eq.{tid}','owner_user_id':f'eq.{user_id}','status':'eq.uploading'},body={'status':'deleted','object_key':None if removed else rows_[0]['object_key'],'object_version_id':None if removed else version_id})
+        raise
+    finally:
+        await file.close()
 
 @router.post('/chats/{chat_id}/media/transfers/{transfer_id}/download')
 async def prepare_media_download(chat_id:UUID,transfer_id:UUID,ctx=Depends(auth)):
     token,user_id=ctx; cid=str(chat_id); tid=str(transfer_id); lease=str(UUID(secrets.token_hex(16)))
     if not await gateway.is_chat_member(token,cid,user_id): raise HTTPException(403,'Not a chat member')
     try: state=await gateway.service_rpc('reserve_chat_media_download',{'p_transfer_id':tid,'p_user_id':user_id,'p_lease':lease})
-    except HTTPException as exc: raise HTTPException(409,exc.detail)
-    chunk_rows=await gateway.service_request('GET','chat_media_chunks',params={'select':'chunk_index,object_key,cipher_bytes','transfer_id':f'eq.{tid}','order':'chunk_index.asc'})
-    if len(chunk_rows)!=int(state['chunk_count']): raise HTTPException(409,'Media manifest is incomplete')
-    return {'lease':lease,'is_view_once':bool(state['is_view_once']),'chunks':[{'index':x['chunk_index'],'bytes':x['cipher_bytes']} for x in chunk_rows]}
+    except HTTPException as exc:
+        detail=str(exc.detail or '')
+        if 'expired' in detail.lower() or 'unavailable' in detail.lower(): raise HTTPException(410,'This file is no longer available. Ask the sender to send it again.')
+        raise HTTPException(409,detail or 'This media is not available to download')
+    return {'lease':lease,'expires_at':state.get('expires_at'),'cipher_bytes':int(state.get('cipher_bytes') or 0),'download_limit':int(state.get('download_limit') or 1),'downloads_remaining':max(0,int(state.get('download_limit') or 1)-int(state.get('download_count') or 0))}
 
-@router.get('/chats/{chat_id}/media/transfers/{transfer_id}/chunks/{chunk_index}')
-async def fetch_media_chunk(chat_id:UUID,transfer_id:UUID,chunk_index:int,lease:str=Query(...),ctx=Depends(auth)):
+@router.get('/chats/{chat_id}/media/transfers/{transfer_id}/download')
+async def download_media_object(chat_id:UUID,transfer_id:UUID,lease:str=Query(...),ctx=Depends(auth)):
     token,user_id=ctx; cid=str(chat_id); tid=str(transfer_id)
     if not await gateway.is_chat_member(token,cid,user_id): raise HTTPException(403,'Not a chat member')
     try: UUID(lease)
     except Exception: raise HTTPException(422,'Invalid download lease')
-    transfers=await gateway.service_request('GET','chat_media_transfers',params={'select':'id,download_lease,download_lease_until,status,expires_at','id':f'eq.{tid}','chat_id':f'eq.{cid}','limit':'1'})
-    if not transfers or transfers[0]['status']!='ready' or transfers[0].get('download_lease')!=lease: raise HTTPException(409,'Download authorization is no longer active')
-    until=transfers[0].get('download_lease_until')
-    if not until or datetime.fromisoformat(until.replace('Z','+00:00'))<=datetime.now().astimezone(): raise HTTPException(409,'Download authorization expired')
-    if transfers[0].get('expires_at') and datetime.fromisoformat(transfers[0]['expires_at'].replace('Z','+00:00'))<=datetime.now().astimezone(): raise HTTPException(410,'Media has expired')
-    chunks=await gateway.service_request('GET','chat_media_chunks',params={'select':'object_key,cipher_bytes','transfer_id':f'eq.{tid}','chunk_index':f'eq.{chunk_index}','limit':'1'})
-    if not chunks: raise HTTPException(404,'Media chunk not found')
-    raw=get_bytes(chunks[0]['object_key'])
-    return Response(content=raw,media_type='application/octet-stream',headers={'Cache-Control':'no-store','Content-Length':str(len(raw))})
+    rows_=await gateway.service_request('GET','chat_media_transfers',params={'select':'id,object_key,cipher_bytes,status,expires_at','id':f'eq.{tid}','chat_id':f'eq.{cid}','status':'eq.ready','limit':'1'})
+    if not rows_ or not rows_[0].get('object_key'): raise HTTPException(410,'This file is no longer available. Ask the sender to send it again.')
+    leases=await gateway.service_request('GET','chat_media_recipient_downloads',params={'select':'download_lease,download_lease_until,download_count,download_limit','transfer_id':f'eq.{tid}','user_id':f'eq.{user_id}','limit':'1'})
+    if not leases or leases[0].get('download_lease')!=lease: raise HTTPException(409,'Download authorization is no longer active')
+    lease_until=leases[0].get('download_lease_until')
+    if not lease_until or datetime.fromisoformat(lease_until.replace('Z','+00:00'))<=datetime.now().astimezone(): raise HTTPException(409,'Download authorization expired')
+    if rows_[0].get('expires_at') and datetime.fromisoformat(rows_[0]['expires_at'].replace('Z','+00:00'))<=datetime.now().astimezone(): raise HTTPException(410,'This file is no longer available. Ask the sender to send it again.')
+    started=await gateway.service_request('PATCH','chat_media_recipient_downloads',params={'transfer_id':f'eq.{tid}','user_id':f'eq.{user_id}','download_lease':f'eq.{lease}','download_started_at':'is.null','download_lease_until':f'gt.{datetime.now().astimezone().isoformat()}'},body={'download_started_at':datetime.now().astimezone().isoformat()})
+    if not started: raise HTTPException(409,'This download has already started. Complete it or retry after the lease expires.')
+    try:
+        body,length=get_stream(rows_[0]['object_key'])
+    except HTTPException as exc:
+        if exc.status_code==404: raise HTTPException(410,'This file is no longer available. Ask the sender to send it again.')
+        raise
+    def stream_body():
+        try:
+            for block in body.iter_chunks(chunk_size=1024*1024):
+                if block: yield block
+        finally:
+            body.close()
+    from starlette.responses import StreamingResponse
+    return StreamingResponse(stream_body(),media_type='application/octet-stream',headers={'Cache-Control':'no-store','Content-Length':str(length),'Content-Disposition':'attachment'})
 
 @router.post('/chats/{chat_id}/media/transfers/{transfer_id}/download-complete')
 async def finish_media_download(chat_id:UUID,transfer_id:UUID,data:dict,ctx=Depends(auth)):
@@ -334,9 +348,12 @@ async def finish_media_download(chat_id:UUID,transfer_id:UUID,data:dict,ctx=Depe
     try: UUID(lease)
     except Exception: raise HTTPException(422,'Invalid download lease')
     result=await gateway.service_rpc('finish_chat_media_download',{'p_transfer_id':str(transfer_id),'p_user_id':user_id,'p_lease':lease})
-    if isinstance(result,dict) and result.get('consumed'):
-        chunks=await gateway.service_request('GET','chat_media_chunks',params={'select':'object_key','transfer_id':f'eq.{transfer_id}'})
-        for chunk in chunks: delete_b2_object(chunk['object_key'])
+    if isinstance(result,dict) and result.get('object_consumed'):
+        rows_=await gateway.service_request('GET','chat_media_transfers',params={'select':'object_key,object_version_id','id':f'eq.{transfer_id}','limit':'1'})
+        object_key=(rows_ or [{}])[0].get('object_key')
+        object_version_id=(rows_ or [{}])[0].get('object_version_id')
+        if object_key and delete_b2_object(object_key,object_version_id):
+            await gateway.service_request('PATCH','chat_media_transfers',params={'id':f'eq.{transfer_id}'},body={'object_key':None,'object_version_id':None})
     return result
 
 @router.post('/chats/{chat_id}/media/transfers/{transfer_id}/download-abort')
@@ -1177,7 +1194,6 @@ import hashlib, secrets, re, json
 from urllib.parse import urlparse
 import httpx
 from .config import settings
-from .b2_storage import presign_put,head,get_bytes,delete as delete_b2_object
 
 class ProfessionalProfileCreate(BaseModel):
     display_name: str | None = Field(default=None,max_length=120)

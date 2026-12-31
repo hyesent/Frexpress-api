@@ -27,21 +27,30 @@ async def lifespan(app: FastAPI):
                 await gateway.service_request('DELETE','chat_delivery_queue',params={'expires_at':f'lt.{now}'})
                 await gateway.service_request('DELETE','chat_message_delivery_receipts',params={'delivered_at':f'lt.{(datetime.now(timezone.utc)-timedelta(days=30)).isoformat()}'})
                 await gateway.service_request('DELETE','chat_key_exchange_requests',params={'created_at':f'lt.{(datetime.now(timezone.utc)-timedelta(days=30)).isoformat()}'})
-                expired=await gateway.service_request('GET','chat_media_transfers',params={'select':'id','status':'in.(ready,expired)','expires_at':f'lt.{now}','limit':'200'})
+                # New single-object transfers: delete expired and fully-consumed B2 objects.
+                expired=await gateway.service_request('GET','chat_media_transfers',params={'select':'id,object_key,object_version_id','status':'in.(ready,expired)','expires_at':f'lt.{now}','limit':'200'})
                 for item in expired or []:
-                    chunks=await gateway.service_request('GET','chat_media_chunks',params={'select':'object_key','transfer_id':f"eq.{item['id']}"})
-                    for chunk in chunks or []: delete_b2_object(chunk['object_key'])
-                    await gateway.service_request('PATCH','chat_media_transfers',params={'id':f"eq.{item['id']}"},body={'status':'expired'})
-                stale=await gateway.service_request('GET','chat_media_transfers',params={'select':'id','status':'eq.uploading','created_at':f'lt.{(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()}','limit':'200'})
+                    key=item.get('object_key')
+                    if key and delete_b2_object(key,item.get('object_version_id')):
+                        await gateway.service_request('PATCH','chat_media_transfers',params={'id':f"eq.{item['id']}"},body={'status':'expired','object_key':None,'object_version_id':None})
+                    else:
+                        await gateway.service_request('PATCH','chat_media_transfers',params={'id':f"eq.{item['id']}"},body={'status':'expired'})
+                consumed=await gateway.service_request('GET','chat_media_transfers',params={'select':'id,object_key,object_version_id','status':'eq.deleted','object_key':'not.is.null','limit':'200'})
+                for item in consumed or []:
+                    if item.get('object_key') and delete_b2_object(item['object_key'],item.get('object_version_id')):
+                        await gateway.service_request('PATCH','chat_media_transfers',params={'id':f"eq.{item['id']}"},body={'object_key':None,'object_version_id':None})
+                stale=await gateway.service_request('GET','chat_media_transfers',params={'select':'id,object_key,object_version_id','status':'eq.uploading','created_at':f'lt.{(datetime.now(timezone.utc)-timedelta(hours=2)).isoformat()}','limit':'200'})
                 for item in stale or []:
+                    key=item.get('object_key')
+                    removed=delete_b2_object(key,item.get('object_version_id')) if key else True
+                    await gateway.service_request('PATCH','chat_media_transfers',params={'id':f"eq.{item['id']}"},body={'status':'deleted','object_key':None if removed else key,'object_version_id':None if removed else item.get('object_version_id')})
+                # Legacy chunk rows from pre-rewrite transfers are cleaned too.
+                legacy=await gateway.service_request('GET','chat_media_transfers',params={'select':'id','status':'in.(expired,deleted)','limit':'200'})
+                for item in legacy or []:
                     chunks=await gateway.service_request('GET','chat_media_chunks',params={'select':'object_key','transfer_id':f"eq.{item['id']}"})
-                    for chunk in chunks or []: delete_b2_object(chunk['object_key'])
-                    await gateway.service_request('DELETE','chat_media_transfers',params={'id':f"eq.{item['id']}"})
-                orphaned=await gateway.service_request('GET','chat_media_transfers',params={'select':'id','status':'eq.ready','linked_to_message':'eq.false','created_at':f'lt.{(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()}','limit':'200'})
-                for item in orphaned or []:
-                    chunks=await gateway.service_request('GET','chat_media_chunks',params={'select':'object_key','transfer_id':f"eq.{item['id']}"})
-                    for chunk in chunks or []: delete_b2_object(chunk['object_key'])
-                    await gateway.service_request('PATCH','chat_media_transfers',params={'id':f"eq.{item['id']}"},body={'status':'deleted'})
+                    for chunk in chunks or []:
+                        if delete_b2_object(chunk['object_key']):
+                            await gateway.service_request('DELETE','chat_media_chunks',params={'object_key':f"eq.{chunk['object_key']}"})
             except Exception:
                 pass
             await asyncio.sleep(900)
@@ -58,7 +67,7 @@ async def lifespan(app: FastAPI):
         try: await media_task
         except asyncio.CancelledError: pass
 
-app=FastAPI(title='Frexpress² Backend API',version='1.3.0',description='Frexpress-owned authentication, shared-key encrypted chat, durable ciphertext delivery, Cloudflare R2 media and Spaces.',lifespan=lifespan)
+app=FastAPI(title='Frexpress² Backend API',version='1.3.0',description='Frexpress-owned authentication, shared-key encrypted chat, durable ciphertext delivery, Backblaze B2 encrypted media and Spaces.',lifespan=lifespan)
 app.add_middleware(CORSMiddleware,allow_origins=settings.origins,allow_credentials=True,allow_methods=['GET','POST','PATCH','PUT','DELETE','OPTIONS'],allow_headers=['Authorization','Content-Type'])
 app.include_router(router)
 app.include_router(auth_router)
@@ -393,17 +402,26 @@ async def spaces_signaling(socket:WebSocket,space_id:str,token:str=Query(...,min
 
 @app.websocket('/spaces/{space_id}/relay')
 async def spaces_audio_relay(socket:WebSocket,space_id:str,token:str=Query(...,min_length=20)):
+    import json, struct
     try:
         uid=await gateway.user_id(token); s=hub.get(space_id)
         await hub.connect(s,uid,socket,audio=True)
-        await socket.send_json({'type':'relay_ready','space_id':space_id,'max_unit_bytes':256*1024})
+        await socket.send_json({'type':'relay_ready','space_id':space_id,'max_audio_file_bytes':12*1024*1024,'format':'single-encrypted-file'})
         while True:
-            packet=await socket.receive_json(); s.last_activity=__import__('time').time()
-            if packet.get('type')!='audio_unit':
-                await socket.send_json({'type':'error','code':'audio_unit_required'}); continue
-            try: result=await hub.audio_unit(s,uid,packet)
+            message=await socket.receive()
+            if message.get('type')=='websocket.disconnect': break
+            frame=message.get('bytes')
+            if frame is None:
+                await socket.send_json({'type':'error','code':'binary_audio_file_required','detail':'Spaces now accepts one encrypted audio file per press-to-talk turn.'}); continue
+            try:
+                if len(frame)<4: raise ValueError('Audio frame is incomplete')
+                header_size=struct.unpack('!I',frame[:4])[0]
+                if header_size<2 or header_size>4096 or len(frame)<4+header_size+28: raise ValueError('Audio frame header or encrypted payload is invalid')
+                header=json.loads(frame[4:4+header_size].decode('utf-8'))
+                if header.get('type')!='audio_file': raise ValueError('Expected one complete audio_file frame')
+                result=await hub.audio_file(s,uid,header,frame[4+header_size:])
             except PermissionError as e: await socket.send_json({'type':'error','code':'speaker_permission_required','detail':str(e)}); continue
-            except ValueError as e: await socket.send_json({'type':'error','code':'invalid_audio_unit','detail':str(e)}); continue
+            except (ValueError,UnicodeDecodeError,json.JSONDecodeError,struct.error) as e: await socket.send_json({'type':'error','code':'invalid_audio_file','detail':str(e)}); continue
             await socket.send_json(result)
     except WebSocketDisconnect: pass
     except Exception as e:

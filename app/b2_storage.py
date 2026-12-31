@@ -1,4 +1,4 @@
-"""Private Backblaze B2 access through its S3-compatible API. Stores ciphertext chunks only."""
+"""Private Backblaze B2 object storage. Stores one encrypted object per attachment."""
 from functools import lru_cache
 import logging
 from urllib.parse import urlsplit
@@ -58,47 +58,81 @@ def client():
             aws_access_key_id=settings.b2_application_key_id,
             aws_secret_access_key=settings.b2_application_key,
             region_name=settings.b2_region,
-            # Use path-style URLs for browser-facing presigned PUTs. This keeps the
-            # signed host equal to the regional B2 endpoint and puts the bucket
-            # in the canonical URI, avoiding virtual-host bucket routing issues.
-            config=Config(signature_version="s3v4", s3={"addressing_style":"path"}),
+            # Use path-style addressing for the backend-to-B2 object API.
+            config=Config(signature_version="s3v4", s3={"addressing_style":"path"}, connect_timeout=10, read_timeout=180, retries={"max_attempts":5,"mode":"standard"}),
         )
     except Exception as exc:
         _log_b2_exception("client_initialization", exc)
         raise HTTPException(503,"Backblaze B2 client could not be initialized") from exc
 
-def _ttl():
-    return max(60,min(900,settings.b2_url_ttl_seconds))
-
-def presign_put(key:str):
-    """Presign a binary PUT without binding Content-Type into SigV4.
-
-    Browser uploads use Uint8Array ciphertext. Leaving Content-Type unsigned
-    avoids requiring the browser to reproduce the exact header value used
-    when the URL was generated.
-    """
-    try:
-        return client().generate_presigned_url("put_object",Params={"Bucket":settings.b2_bucket,"Key":key},ExpiresIn=_ttl())
-    except Exception as exc:
-        _log_b2_exception("presigned_put_url_generation", exc)
-        raise HTTPException(503,"Could not authorize a Backblaze B2 upload") from exc
-
 def head(key:str):
     try:
         return client().head_object(Bucket=settings.b2_bucket,Key=key)
     except Exception as exc:
-        raise HTTPException(409,"An encrypted media chunk is missing or incomplete") from exc
+        _log_b2_exception("object_head", exc)
+        raise HTTPException(502,"Backblaze could not verify the stored media object") from exc
 
-def delete(key:str):
+def delete(key:str, version_id:str|None=None):
+    if not key:
+        return True
     try:
-        client().delete_object(Bucket=settings.b2_bucket,Key=key)
-    except Exception:
-        # Cleanup is best-effort; lifecycle cleanup can retry later.
-        pass
-
-def get_bytes(key:str)->bytes:
-    try:
-        response=client().get_object(Bucket=settings.b2_bucket,Key=key)
-        return response["Body"].read()
+        params={"Bucket":settings.b2_bucket,"Key":key}
+        if version_id:
+            # B2 requires VersionId for permanent deletion; without it S3 DeleteObject
+            # creates a hide marker and leaves the underlying bytes in older versions.
+            params["VersionId"]=version_id
+        client().delete_object(**params)
+        return True
     except Exception as exc:
-        raise HTTPException(404,"Encrypted media chunk is unavailable") from exc
+        response=getattr(exc,"response",{}) or {}
+        code=str((response.get("Error") or {}).get("Code") or "")
+        if code in {"NoSuchVersion","NoSuchKey","404"}:
+            return True
+        _log_b2_exception("object_delete", exc)
+        return False
+
+def upload_fileobj(key: str, fileobj, content_length: int):
+    """Upload one encrypted attachment object. Boto3 uses multipart only above 64 MiB."""
+    try:
+        from boto3.s3.transfer import TransferConfig
+        config = TransferConfig(
+            multipart_threshold=64 * 1024 * 1024,
+            multipart_chunksize=16 * 1024 * 1024,
+            max_concurrency=2,
+            use_threads=True,
+        )
+        fileobj.seek(0)
+        client().upload_fileobj(
+            fileobj, settings.b2_bucket, key,
+            ExtraArgs={"ContentType": "application/octet-stream"},
+            Config=config,
+        )
+        meta = head(key)
+        if int(meta.get("ContentLength", -1)) != int(content_length):
+            error=HTTPException(502, "Backblaze stored an incomplete media object")
+            error.b2_version_id=meta.get("VersionId")
+            raise error
+        if not meta.get("VersionId"):
+            error=HTTPException(502, "Backblaze did not return an object version ID; permanent media deletion cannot be guaranteed")
+            error.b2_version_id=None
+            raise error
+        return meta
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _log_b2_exception("object_upload", exc)
+        raise HTTPException(502, "The encrypted media file could not be stored in Backblaze") from exc
+
+
+def get_stream(key: str):
+    """Return a streaming B2 response body and its metadata without buffering it."""
+    try:
+        response = client().get_object(Bucket=settings.b2_bucket, Key=key)
+        return response["Body"], int(response.get("ContentLength", 0))
+    except Exception as exc:
+        response=getattr(exc,"response",{}) or {}
+        code=str((response.get("Error") or {}).get("Code") or "")
+        _log_b2_exception("object_download", exc)
+        if code in {"NoSuchKey","NoSuchVersion","404"}:
+            raise HTTPException(404,"This media is no longer available. Ask the sender to send the file again.") from exc
+        raise HTTPException(502,"Backblaze could not serve this media right now. Please try again.") from exc

@@ -1,16 +1,16 @@
-"""Ephemeral Frexpress Spaces state and opaque discrete-audio relay.
+"""Ephemeral Frexpress Spaces state and opaque complete-recording relay.
 
 No database, disk, or server-side transcript/audio persistence is used here.
 """
 from __future__ import annotations
-import asyncio, base64, time, uuid
+import asyncio, time, uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from typing import Any
 from fastapi import WebSocket
 
 ROOM_TYPES = {"private", "open", "public", "multi_speaker"}
-MAX_UNIT_BYTES = 256 * 1024
+MAX_AUDIO_FILE_BYTES = 12 * 1024 * 1024
 MAX_DURATION_MS = 120_000
 MAX_SPACE_PARTICIPANTS = 5000
 DEPARTURE_GRACE_SECONDS = 300
@@ -40,7 +40,7 @@ class Space:
     audio_sockets: dict[str, set[WebSocket]] = field(default_factory=dict)
     subscriptions: dict[str, set[str]] = field(default_factory=dict)
     public_keys: dict[str, dict[str, Any]] = field(default_factory=dict)
-    seen_audio_units: dict[str, float] = field(default_factory=dict)
+    seen_audio_files: dict[str, float] = field(default_factory=dict)
     last_audio_seq: dict[str, int] = field(default_factory=dict)
     ptt_state: dict[str, Any] = field(default_factory=lambda: {"active_speaker": None, "queue": [], "grants": [], "updated_at": None})
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -284,49 +284,51 @@ class SpacesHub:
         await self.broadcast(s,{"type":"speaker_revoked","user_id":target,"ptt_state":s.ptt_state})
         return {"status":"revoked","user_id":target}
 
-    async def audio_unit(self,s:Space,uid:str,packet:dict[str,Any]):
+    async def audio_file(self,s:Space,uid:str,header:dict[str,Any],encrypted_file:bytes):
+        """Fan out one complete, opaque encrypted recording for a single PTT turn."""
         s.last_activity=time.time()
         if not self.can_speak(s,uid): raise PermissionError("Speaking permission is not active")
-        if s.ptt_state.get("active_speaker") != uid: raise PermissionError("Press-to-talk must be active before sending an audio unit")
-        required={"unit_id","room_timer_position","seq","timestamp","duration_ms","codec","ciphertext"}
-        if not required.issubset(packet): raise ValueError("Audio unit is missing required header fields")
-        unit=str(packet["unit_id"])
-        try: uuid.UUID(unit)
-        except Exception: raise ValueError("unit_id must be a UUID")
+        if s.ptt_state.get("active_speaker") != uid: raise PermissionError("Press-to-talk must be active before sending an audio file")
+        required={"file_id","room_timer_position","seq","timestamp","duration_ms","codec"}
+        if not required.issubset(header): raise ValueError("Audio file is missing required header fields")
+        file_id=str(header["file_id"])
+        try: uuid.UUID(file_id)
+        except Exception: raise ValueError("file_id must be a UUID")
         now=time.monotonic()
-        if s.seen_audio_units.get(unit,0)>now:
-            return {"type":"audio_ack","unit_id":unit,"duplicate":True,"forwarded_to":0}
-        pos=packet["room_timer_position"]; seq=packet["seq"]; duration=packet["duration_ms"]
+        if s.seen_audio_files.get(file_id,0)>now:
+            return {"type":"audio_ack","file_id":file_id,"duplicate":True,"forwarded_to":0}
+        pos=header["room_timer_position"]; seq=header["seq"]; duration=header["duration_ms"]
         if not isinstance(pos,int) or pos<0 or pos>2**53: raise ValueError("Invalid room_timer_position")
         if not isinstance(seq,int) or seq<0: raise ValueError("Invalid sequence number")
         if seq <= s.last_audio_seq.get(uid,-1): raise ValueError("Audio sequence must increase monotonically for each speaker")
         if not isinstance(duration,int) or not 1<=duration<=MAX_DURATION_MS: raise ValueError("Invalid duration_ms")
-        if not isinstance(packet["codec"],str) or len(packet["codec"])>32: raise ValueError("Invalid codec")
-        try: blob=base64.b64decode(packet["ciphertext"],validate=True)
-        except Exception: raise ValueError("ciphertext must be base64")
-        if not blob or len(blob)>MAX_UNIT_BYTES: raise ValueError("Encrypted audio unit exceeds size limit")
-        # The relay only reads the clear routing header and forwards ciphertext unchanged.
-        out={"type":"audio_unit","space_id":s.id,"speaker_id":uid,"unit_id":unit,"room_timer_position":pos,"seq":seq,
-             "timestamp":packet["timestamp"],"duration_ms":duration,"codec":packet["codec"],"ciphertext":packet["ciphertext"]}
+        codec=header["codec"]
+        if not isinstance(codec,str) or len(codec)>64: raise ValueError("Invalid codec")
+        if not encrypted_file or len(encrypted_file)>MAX_AUDIO_FILE_BYTES: raise ValueError("Encrypted audio file exceeds 12 MiB limit")
+        # Binary frame: uint32 header length + UTF-8 JSON header + IV + AES-GCM ciphertext.
+        import json, struct
+        safe_header={"type":"audio_file","space_id":s.id,"speaker_id":uid,"file_id":file_id,
+                     "room_timer_position":pos,"seq":seq,"timestamp":str(header["timestamp"]),
+                     "duration_ms":duration,"codec":codec}
+        encoded=json.dumps(safe_header,separators=(",",":" )).encode("utf-8")
+        frame=struct.pack("!I",len(encoded))+encoded+encrypted_file
         s.last_audio_seq[uid]=seq
-        s.seen_audio_units={key:expiry for key,expiry in s.seen_audio_units.items() if expiry>now}
-        s.seen_audio_units[unit]=now+120
-        if len(s.seen_audio_units)>5000:
-            for key in list(s.seen_audio_units)[:1000]: s.seen_audio_units.pop(key,None)
+        s.seen_audio_files={key:expiry for key,expiry in s.seen_audio_files.items() if expiry>now}
+        s.seen_audio_files[file_id]=now+120
+        if len(s.seen_audio_files)>5000:
+            for key in list(s.seen_audio_files)[:1000]: s.seen_audio_files.pop(key,None)
         recipients=[]
         for rid,socks in s.audio_sockets.items():
             if rid==uid: continue
             wanted=s.subscriptions.get(rid)
-            if wanted is None or uid in wanted:
-                recipients.extend(socks)
-        # Fan-out concurrently so a slow listener does not serialize the room's delivery path.
+            if wanted is None or uid in wanted: recipients.extend(socks)
         async def deliver(ws):
-            try: await asyncio.wait_for(ws.send_json(out),timeout=2.0); return True
+            try: await asyncio.wait_for(ws.send_bytes(frame),timeout=8.0); return True
             except Exception: return False
         results=[]
-        for offset in range(0,len(recipients),200):
-            batch=recipients[offset:offset+200]
-            results.extend(await asyncio.gather(*(deliver(ws) for ws in batch)))
-        return {"type":"audio_ack","unit_id":unit,"forwarded_to":sum(1 for ok in results if ok)}
+        for offset in range(0,len(recipients),100):
+            results.extend(await asyncio.gather(*(deliver(ws) for ws in recipients[offset:offset+100])))
+        return {"type":"audio_ack","file_id":file_id,"forwarded_to":sum(1 for ok in results if ok),"bytes":len(encrypted_file)}
+
 
 hub=SpacesHub()

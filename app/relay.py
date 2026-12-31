@@ -2,9 +2,12 @@
 import asyncio
 import json
 import time
+import logging
 from collections import defaultdict
 from fastapi import WebSocket
 from .config import settings
+
+logger = logging.getLogger(__name__)
 
 class InMemoryRelay:
     def __init__(self) -> None:
@@ -201,6 +204,8 @@ class InMemoryRelay:
             try:
                 await persist_message({"message_id":msg_id,"ciphertexts":ciphertexts if isinstance(ciphertexts,dict) else {"legacy":ciphertext},"epoch":epoch,"payload_kind":packet.get("payload_kind","text"),"key_scheme":key_scheme,"anonymous":anonymous,"sender_public_key":outbound.get("sender_public_key"),"media_transfer_ids":media_transfer_ids})
             except Exception:
+                # Do not log the packet, ciphertext, token, or media contents.
+                logger.exception("Durable chat queue enqueue failed (chat_id=%s message_id=%s)", chat_id, msg_id)
                 await sender_socket.send_json({"type":"error","code":"durable_queue_unavailable"})
                 return False
         self.seen[dedupe_key] = now + settings.dedupe_ttl_seconds
