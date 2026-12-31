@@ -92,36 +92,76 @@ def delete(key:str, version_id:str|None=None):
         return False
 
 def upload_fileobj(key: str, fileobj, content_length: int):
-    """Upload one encrypted attachment object. Boto3 uses multipart only above 64 MiB."""
-    try:
-        from boto3.s3.transfer import TransferConfig
-        config = TransferConfig(
-            multipart_threshold=64 * 1024 * 1024,
-            multipart_chunksize=16 * 1024 * 1024,
-            max_concurrency=2,
-            use_threads=True,
-        )
-        fileobj.seek(0)
-        client().upload_fileobj(
-            fileobj, settings.b2_bucket, key,
-            ExtraArgs={"ContentType": "application/octet-stream"},
-            Config=config,
-        )
+    """Upload one encrypted object with PutObject first and managed transfer as fallback."""
+    content_length = int(content_length)
+    extra_args = {"ContentType": "application/octet-stream"}
+
+    def verify_uploaded_object():
         meta = head(key)
-        if int(meta.get("ContentLength", -1)) != int(content_length):
-            error=HTTPException(502, "Backblaze stored an incomplete media object")
-            error.b2_version_id=meta.get("VersionId")
+        if int(meta.get("ContentLength", -1)) != content_length:
+            error = HTTPException(502, "Backblaze stored an incomplete media object")
+            error.b2_version_id = meta.get("VersionId")
             raise error
         if not meta.get("VersionId"):
-            error=HTTPException(502, "Backblaze did not return an object version ID; permanent media deletion cannot be guaranteed")
-            error.b2_version_id=None
+            error = HTTPException(
+                502,
+                "Backblaze did not return an object version ID; permanent media deletion cannot be guaranteed",
+            )
+            error.b2_version_id = None
             raise error
         return meta
+
+    b2 = client()
+
+    # Prefer the simple, single-request S3 operation for normal attachment uploads.
+    try:
+        fileobj.seek(0)
+        b2.put_object(
+            Bucket=settings.b2_bucket,
+            Key=key,
+            Body=fileobj,
+            ContentLength=content_length,
+            ContentType=extra_args["ContentType"],
+        )
+    except Exception as put_exc:
+        _log_b2_exception("object_upload_put_object", put_exc)
+
+        # PutObject may have consumed the stream before the connection failed.
+        # Rewind the same encrypted bytes before handing them to the managed transfer.
+        try:
+            fileobj.seek(0)
+            from boto3.s3.transfer import TransferConfig
+            config = TransferConfig(
+                multipart_threshold=64 * 1024 * 1024,
+                multipart_chunksize=16 * 1024 * 1024,
+                max_concurrency=2,
+                use_threads=True,
+            )
+            b2.upload_fileobj(
+                fileobj,
+                settings.b2_bucket,
+                key,
+                ExtraArgs=extra_args,
+                Config=config,
+            )
+        except Exception as fallback_exc:
+            _log_b2_exception("object_upload_upload_fileobj_fallback", fallback_exc)
+            raise HTTPException(
+                502,
+                "The encrypted media file could not be stored in Backblaze",
+            ) from fallback_exc
+
+    # Verify size and version before the caller marks the transfer as ready.
+    try:
+        return verify_uploaded_object()
     except HTTPException:
         raise
     except Exception as exc:
-        _log_b2_exception("object_upload", exc)
-        raise HTTPException(502, "The encrypted media file could not be stored in Backblaze") from exc
+        _log_b2_exception("object_upload_verification", exc)
+        raise HTTPException(
+            502,
+            "Backblaze could not verify the stored media object",
+        ) from exc
 
 
 def get_stream(key: str):
