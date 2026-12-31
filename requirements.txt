@@ -9,3 +9,4 @@ pytest-asyncio>=0.24,<1
 PyJWT>=2.10,<3
 phonenumbers>=8.13,<10
 boto3>=1.35,<2
+python-multipart>=0.0.9,<1
